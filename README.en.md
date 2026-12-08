@@ -2,112 +2,76 @@
 
 [简体中文](README.md) | English
 
-When your work spans dozens of AI chat windows at once, the hardest part is rarely whether the model is smart enough—it's that **context scatters everywhere, yesterday's architecture decision is buried in some forgotten thread, and you're never quite sure what the AI actually changed or spent**.
+Wangchao is a cross-session control plugin for DeepSeek Harness (DSH). It provides the “Imperial Study” workspace: one place for authorized sessions, project research, ideas, memory, memorials, and governance state, with traceable sources. This document covers version `0.5.1`.
 
-**Wangchao (王朝)** is a cross-session command-and-control system built to solve this. Currently implemented on top of **DeepSeek Harness (DSH)** through its *Imperial Study* (御书房) workspace UI, it brings your authorized sessions, project ideas, research stages, daily digests, and safety checks together in one place—giving you clarity at a glance, traceable citations for every claim, and full human control over every decision. Looking ahead, Wangchao aims to grow beyond a single host into a unified **multi-Agent management** hub.
+## What it is for
 
-![Wangchao Daylight Preview](promo-screenshots/01-warroom-daylight.png)
-*▲ Wangchao · Daylight Paper Theme (Imperial Study view preview with illustrative data)*
+When work is spread across many conversations, the hard part is not model capability but knowing where context lives, where a conclusion came from, and what the current permission boundary is. Wangchao:
 
----
+- reads only explicitly authorized sessions and exposes status, detail, summaries, and references;
+- keeps conclusions, facts, hypotheses, and model suggestions separate;
+- separates “adopt a plan” from “execute a task”; execution is off by default;
+- marks uncertain outcomes as unknown instead of retrying or backfilling silently.
 
-## What It Gives You
+## The workspace
 
-### 1. The Imperial Study: Clarity at a Glance, Day or Night
-Stop digging through an endless flat list of chats. The Imperial Study organizes your workspace into three focused columns:
-- **Left — Roles & Projects**: Track your Chief Advisor, Hanlin Archivist, and Executor seats alongside your projects, research tracks, and quick idea captures—with stage transitions, locked facts, and instant search.
-- **Center — Focused Advising**: Keep the conversation centered on the current session with collapsible history, without old logs flooding your screen.
-- **Top Bar & Bottom Cards**: See new sessions, pending items, budget usage, and the daily Hanlin Digest in one glance, with a clean modal viewer for full daily briefs.
+- **Chief**: a read-only adviser. It can read authorized summaries, project facts, and citations, and propose plans. It cannot modify files or dispatch execution directly.
+- **Plans and tasks**: you can adopt, reject, or copy them. Execution requires separate authorization and per-task confirmation. This version accepts dispatch only in explicitly configured, isolated fake-model tests. Real execution remains frozen.
+- **Projects and research**: stages, lifecycle events, idea inbox, fact claims, disputes, and recovery packs.
+- **Memory**: layered memory, search, context compilation, review queue, and manual review entry points.
+- **Terms, inbox, and charter**: chief terms and handover, a read-only memorial inbox, and the rule text with its version.
+- **Treasury and Censorate**: local budget observation, anomalies, and “unverified” states. When something cannot be checked, the UI says so rather than showing a false pass.
+- **Desktop workspace**: light/dark themes, report bar, evidence drawer, and a standalone window.
 
-![The Imperial Study Dark Ink Theme Preview](promo-screenshots/02-warroom-dark-ink.png)
-*▲ The Imperial Study · Dark Ink Theme (design preview with illustrative data)*
+## Permissions and defaults
 
-### 2. Chief Advisor: Counsel Without Overreach
-Your Chief Advisor is a **read-only strategist**, never a rogue script editing files behind your back:
-- It reads only the session summaries and project facts you explicitly authorize, helping you connect dots across threads and draft actionable plans.
-- **Plan adoption is strictly separated from execution**: for any proposed plan, you can independently **Adopt** (archive locally with zero model calls or background execution), **Copy task text** (take it back to your main session), or **Reject**. The real executor stays safely frozen by default.
+- **Read-only by default**: sessions outside the configured allowlist are not collected; revoked access does not keep serving old content.
+- **Execution is off by default**: enabling it requires a separate configuration step and still passes the root guard, execution policy, budget gate, and task lifecycle checks.
+- **Adoption is not execution**: adoption is a local archive only; execution needs a separate confirmation.
+- **Unknown stays blocked**: unknown results, unknown cost, or unconfirmed stops remain blocking. They are not retried automatically or treated as zero cost.
+- **Local budget is not a provider bill ceiling**: it is a local estimate and circuit breaker; actual charges follow the provider bill.
 
-### 3. Traceable Evidence: Zero Guesswork
-Nothing is worse than an AI summary that sounds confident but can't point to where it came from:
-- Every `[seq]` citation in the Chief Advisor's replies turns into a clickable anchor, opening the evidence drawer on the right so you can verify the exact source metadata.
-- Project facts you confirm and **lock** cannot be silently overwritten by later summaries or model suggestions.
+## Install
 
-![Evidence Drawer Preview](promo-screenshots/03-evidence-drawer.png)
-*▲ Clickable `[seq]` Evidence Drawer & Read-Only Verification (design preview with illustrative data)*
+Download `dsh-wangchao-0.5.1.tgz` from the [v0.5.1 release page](https://github.com/MacilyDots/dsh-wangchao/releases/tag/v0.5.1) and verify it against the SHA-256 listed there. This example uses the CLI-managed `web` profile.
 
-### 4. Research Workflow: Ideas Don't Get Lost, and Tomorrow Can Pick Up
-Scattered chats are survivable; ideas without a home are not. Wangchao treats research as a traceable line:
-- **Idea inbox**: Capture a thought in one line, review it under *To sort*, then confirm, ignore, or promote it into research. Duplicate submissions are de-duplicated.
-- **Stages and lifecycle**: Spark → Exploring → Validated → Established, with time, actor, and reason recorded for every change; shelving, rekindling, and resuming all leave an event trail.
-- **Layered facts**: User statements, model inferences, and evidence-backed claims are labeled separately. Locked facts cannot be overwritten by models or summaries, and disputes/supersessions are shown as they are.
-- **Recovery pack**: Generate a Markdown pack with the goal, current stage, confirmed conclusions, open hypotheses, dead ends, open questions, linked sessions, and citations. It is preview-and-copy only, never auto-creates sessions, and redacts credential-shaped text before export.
+```powershell
+$archive = (Resolve-Path './dsh-wangchao-0.5.1.tgz').Path
+dsh plugin --profile web add $archive
+```
 
-### 5. The Censorate: An Honest Gatekeeper
-Many tools paint a green checkmark even when nothing was actually checked. The Censorate does the opposite—**if something hasn't been verified, it says so**:
-- It clearly separates **Frozen**, **Abnormal**, **Unverified**, and **Normal** states.
-- Whenever probes are missing, execution is unconfigured, or your authorized scope is incomplete, it honestly reports **Unverified** instead of faking a pass.
-
----
-
-## Quick Start
-
-Register the plugin in your DeepSeek Harness profile (`cordis.patch.yml`):
+Desktop users manage installation through the Desktop plugin interface. To configure observation mode explicitly, add the following to a profile with Wangchao installed.
 
 ```yaml
 - insert:
     - id: dsh-wangchao
       name: dsh-wangchao
       config:
-        allowSessions: []
-        allowCwds: []
-        excludeCwds: []
-        excludeSessions: []
-        stateDir: "<DSH_HOME>/wangchao"
+        observeOnly: true
 ```
 
-Add the directories or session IDs you want to include under `allowCwds` or `allowSessions`, restart DeepSeek Harness, and open **御书房** from the sidebar.
+`observeOnly: true` enables read-only observation only. Enable other capabilities one by one for your own profile; do not copy another machine's production configuration.
 
-**Rule semantics**: leaving a field empty and saving means *explicitly not authorized* for that dimension (it will not fall back to the config file). Clearing an *inherited exclude* rule widens collection scope and requires an explicit confirmation. Saving only submits the fields you edited; untouched fields keep their existing meaning. To restore the config baseline, click *Restore config baseline* (or use the per-field *Restore inherited* action). Legacy empty arrays migrate per dimension: allows stay as empty sets (tighter), excludes fall back to the config baseline so upgrade never silently drops configured denials.
+### Upgrade
 
-Optional runtime settings (safe defaults; invalid values fail closed or fall back to defaults):
+1. Stop DSH and back up the target profile's `package.json`, `cordis.patch.yml`, and Wangchao state directory.
+2. Install the 0.5.1 package as shown above and retain the existing profile configuration.
+3. After start-up, verify the package version is `0.5.1` and that the existing configuration, task ledger, authorization scope, and shutdown records were not rewritten.
+4. In the workspace, check session status, task list, and Censorate notices. Unknown cost or unconfirmed stops must remain as they are.
 
-| Setting | Default | Purpose |
-|---|---|---|
-| `pollIntervalMs` | 30000 (min 5000) | Collection poll interval |
-| `maxSessionsPerPoll` | 10 | Max sessions synced per round |
-| `maxAttemptsPerChild` | 2 | Daily attempt cap per executor child |
-| `maxTotalTrialRequests` | 2 | Lifetime real-request cap (manual review after exhaustion) |
-| `budgetLimitUsd` / `budgetSingleUsd` | 0 / 0.01 | Local budget gate (cumulative / single request; not a provider bill) |
-| `stateDir` | `<DSH_HOME>/wangchao` | State directory |
+## Fixes in 0.5.1
 
----
+- **Pre-start failure cleanup**: a failure before the execution unit is called is recorded as `failed / not-started`, the child registration for that attempt is removed, and the failure is not misreported as unknown cost. If start-up was attempted or evidence is incomplete, the result remains `unknown`.
+- **Truncated output cleanup**: an execution that stops at `max-tokens` is recorded as failed. The child registration is cleared after identity, tool audit, and disposal are confirmed. If a summary stops at the limit without usable text, the run records `output-truncated-before-text` and possible charges without saving a summary.
 
-## Upgrading from 0.5.0-alpha.4.1
+## Verification status
 
-1. Stop DSH (or at least the instance using that `stateDir`) and back up the whole `wangchao` state directory.
-2. Upgrade to `0.5.0-alpha.5.1`.
-3. Open *Collection Scope* and verify each field's source (panel override / inherited config) and the effective exclusion result.
-4. If the old `rulesOverride` no longer matches your config, use *Restore config baseline* (or the per-field *Restore inherited* action).
-5. Early versions had a stale-lock takeover race (see [SECURITY-ADVISORY.md](SECURITY-ADVISORY.md)). If `exec-budget.lock` is left over, confirm no active writer and delete it manually before upgrading. **Do not delete** `writer-epoch.json` or the ledger.
+- The 0.5.1 package version, release manifest, and packaged files have been checked for consistency.
+- Targeted regressions cover the pre-start failure and truncated-output paths. Real model calls, real executor round-trips, and desktop visual acceptance require separate authorization and verification in the target profile.
+- Install the `.tgz` with the profile plugin command shown above.
 
-## Known Limitations
+## License and security
 
-- **Electron desktop / SEC-1C isolation acceptance: NOT VERIFIED / BLOCKED.** UI evidence comes from an isolated browser and an isolated DSH Web GUI, not an Electron acceptance run.
-- **Real commercial-model agent round-trip**: acceptance status follows the actual evidence at release time; unverified items are not described as passing.
-- The local budget gate is an estimator/circuit breaker, not a provider bill cap.
-- Recovery-pack redaction uses finite patterns and cannot prove exhaustiveness; session bodies are excluded by default.
+MIT. See [SECURITY-ADVISORY.md](SECURITY-ADVISORY.md) for security boundaries and upgrade notes.
 
----
-
-## What's Next
-
-For now, Wangchao is focused on stabilizing its DSH-based foundation (read-only advisor, traceable ledger, separated plan adoption, and honest inspection). Looking ahead, we plan to:
-- Evolve beyond a single host toward **unified multi-Agent management and coordination**;
-- Gradually unlock a **controlled real executor** once strict workspace isolation and budget-audit acceptance are complete;
-- Deepen **long-term project memory and research continuity** (including smoother recovery packs and cross-session handoffs).
-
----
-
-## License
-
-MIT
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)

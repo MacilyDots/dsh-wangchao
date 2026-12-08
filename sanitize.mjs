@@ -16,6 +16,9 @@ const PATTERNS = [
   [/\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]'],
   // 常见键值：api_key / apiKey / api-key / access_token / token / secret / password / key / cred
   [/\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|credential|secret|password|passwd|token|key|sig|signature)\b(\s*[:=]\s*)("?)[^\s"'&,;]{4,}/gi, '$1$2$3[REDACTED]'],
+  // 复合键名：CUSTOM_API_KEY / OPENCODE_API_KEY / DEEPSEEK_API_KEY 这类「前缀_」形式。
+  // 上面的 \b 边界匹配不到（下划线是 word 字符），所以单独补一条；只遮值、保留键名。
+  [/((?:[A-Za-z][A-Za-z0-9]*[_-])+(?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|TOKEN|SECRET))(\s*[:=]\s*)("?)[^\s"'&,;]{4,}/gi, '$1$2$3[REDACTED]'],
   // URL userinfo（https://user:password@host）：口令位必须遮罩，不能只处理 query。
   [/\b(https?:\/\/[^\s\/:@]+:)([^\s\/@]+)(@)/gi, '$1[REDACTED]$3'],
   // URL query/片段里的 creds

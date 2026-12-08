@@ -71,6 +71,30 @@ export {
 import { orphanTmpState } from './orphan-tmp.mjs';
 import { createStateDomain, RULE_KEYS, RULE_FORMAT_EXPLICIT, normalizeRuleSet, mergeRules, saveState } from './state.mjs';
 import { createExecGateWiring, MAX_OUTPUT_TOKENS, MAX_TOTAL_TRIAL_REQUESTS } from './exec-gate-wiring.mjs';
+// v0.6.0 WP01 国库：只读数据源/路由 + 宿主 llm/stream usage 旁路观察账本。
+import { createTreasurySources } from './treasury-sources.mjs';
+import { buildTreasuryRoutes } from './treasury-routes.mjs';
+import { createTreasuryUsageLog } from './treasury-usage.mjs';
+// v0.6.0 WP02 都察院：统一告警模型/只读异常源/独立路由。
+import { buildAnomalies, createAnomalyTracker } from './anomaly-model.mjs';
+import { createAnomalySources, createRescueProbe } from './anomaly-sources.mjs';
+import { buildAnomalyRoutes } from './anomaly-routes.mjs';
+// v0.6.0 WP03 翰林院与独立记忆核心。
+import { openMemoryStore } from './memory-store.mjs';
+import { buildRelayPack } from './handoff-pack.mjs';
+import { buildMemoryRoutes } from './memory-routes.mjs';
+import { searchEntries, queryAsOf } from './memory-model.mjs';
+import { buildMemoryIndex, queryIndex, indexIsStale } from './memory-index.mjs';
+import { compileContext } from './context-compiler.mjs';
+import { createMemoryJobs } from './memory-jobs.mjs';
+// v0.6.0 WP04 首辅任期、换届与决策连续性。
+import { createTermStore } from './term-store.mjs';
+import { termHealth, evaluateSuccession, TERM_STATE_LABELS } from './term-model.mjs';
+import { buildTermRoutes } from './term-routes.mjs';
+import { verifyRelayPackIntegrity } from './handoff-pack.mjs';
+// v0.6.0 WP05 御书房治理闭环。
+import { buildInbox } from './inbox-model.mjs';
+import { charterView, charterRules } from './charter.mjs';
 
 // 执行守卫的跨实例交接键。
 // 依据（2026-11-13 三探针实测，见 safety/harness/guard-owner-probe{,2,3}.mjs）：
@@ -617,6 +641,44 @@ export async function apply(ctx, config) {
     state, stateLoadIssue, stateCorruptBackup, persistState: rawPersistState,
   } = stateDom;
 
+  // v0.6.0 WP01 国库：所有实例都只做只读数据源 + 旁路观察；账本写入路径与门禁不变。
+  const treasurySources = createTreasurySources({ stateDir, dshHome });
+  // v0.6.0 WP02 都察院：只读异常源 + 内存告警跟踪（不自动执法/恢复/清锁）。
+  const anomalySources = createAnomalySources({ stateDir });
+  const rescueProbe = createRescueProbe({ dshHome });
+  const anomalyTracker = createAnomalyTracker();
+  // 王朝独立记忆核心：失败只降级，不影响插件启动；不自动恢复损坏的记忆库。
+  let memory = null;
+  let memoryStoreError = null;
+  try {
+    memory = openMemoryStore({ file: path.join(stateDir, 'memory.json') });
+  } catch (e) {
+    memoryStoreError = String(e?.message ?? e).slice(0, 300);
+  }
+  // 记忆派生索引：内存态、可随时重建；不跨授权缓存。
+  let memoryIndex = null;
+  let memoryJobs = null;
+  let memoryJobsError = null;
+  try {
+    memoryJobs = createMemoryJobs({ file: path.join(stateDir, 'memory-jobs.json') });
+  } catch (e) {
+    memoryJobsError = String(e?.message ?? e).slice(0, 300);
+  }
+  // 任期存储：复用 state.terms，不新建平行文件。
+  const termStore = createTermStore({ getState: () => state, persistState: () => persistState() });
+  const treasuryUsage = createTreasuryUsageLog({
+    // 归因只从插件闭包持有的实时映射反查，不采信请求体字段。
+    attribute: (sid) => {
+      if (!sid) return { role: null, taskId: null, project: null, purpose: null };
+      if (sid === HANLIN_SESSION_ID) return { role: 'hanlin', taskId: null, project: null, purpose: null };
+      if (state.chief && state.chief.sessionId === sid) return { role: 'chief', taskId: null, project: null, purpose: null };
+      for (const [taskId, childId] of execChildIdByTask) {
+        if (childId === sid) return { role: 'executor', taskId, project: null, purpose: null };
+      }
+      // 宿主其它会话不进国库观察账本：没有 cwd 无法做 decideAccess，宁可不记也不跨授权面。
+      return null;
+    },
+  });
   // S4：持久化前扫描 summaryRuns；发现未知/损坏时拒绝写盘，避免把原始损坏值覆盖成空。
   const persistState = () => {
     const mapKind = classifyRunsMap(state.summaryRuns);
@@ -1440,13 +1502,8 @@ export async function apply(ctx, config) {
     }
     // 派发阶段证据：在 startActivation 之前复核，且必须带上本次任务↔子会话归属。
     // 不通过时 startAttempted 仍为 false，finally 会按「未启动」收尾并清登记。
-    const admissionDispatch = measureExecAdmission('dispatch', {
-      preflight, beginOk: lifecycleStarted === true, childId: reservedChildId, taskId: task.id,
-    });
-    if (!admissionDispatch.ok) {
-      return { status: 'unknown', failureReason: '派发准入证据不足，未启动执行单元：' + admissionDispatch.reasons.join(',') };
-    }
-    let lifecycleConfirmed = false;
+    let lifecycleConfirmed = false; let auditedTokenStop = false;
+    let cloudRecoveryOutput = null;
     const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, 90000);
     const relayAbort = () => ctrl.abort();
     if (bridge.signal?.aborted) relayAbort();
@@ -1462,13 +1519,33 @@ export async function apply(ctx, config) {
     });
     aborted.catch(() => {});
     try {
-      if (ctrl.signal.aborted) return { status: 'timeout', failureReason: '执行超时，结果未知，不自动重发' };
+      const admissionDispatch = measureExecAdmission('dispatch', {
+        preflight, beginOk: lifecycleStarted === true, childId: reservedChildId, taskId: task.id,
+      });
+      if (!admissionDispatch.ok) {
+        return {
+          status: 'failed',
+          notStarted: true,
+          childId: reservedChildId,
+          failureReason: '派发准入证据不足（未启动执行单元）：' + admissionDispatch.reasons.join(','),
+        };
+      }
+      if (ctrl.signal.aborted) {
+        return {
+          status: 'failed',
+          notStarted: true,
+          childId: reservedChildId,
+          failureReason: '执行在启动前已中止（未启动执行单元）',
+        };
+      }
       // preset 后备核对：必须在启动子 Agent 之前完成。不通过就拒绝派发（不静默降级成纯 guard）。
       const fallbackCheck = checkExecFallback(parent?.session?.header?.cwd ?? null);
       if (fallbackCheck.ok !== true) {
         return {
-          status: 'unknown',
-          failureReason: 'preset 后备无法确认，拒绝派发：' + fallbackCheck.reason
+          status: 'failed',
+          notStarted: true,
+          childId: reservedChildId,
+          failureReason: 'preset 后备无法确认（未启动执行单元）：' + fallbackCheck.reason
             + (fallbackCheck.advice ? '（' + fallbackCheck.advice + '）' : ''),
         };
       }
@@ -1554,6 +1631,7 @@ export async function apply(ctx, config) {
         return { status: 'unknown', failureReason: '执行 Agent 存在无法确认是否被拒的工具调用：' + audit.forbiddenUnconfirmed.map((c) => c.name ?? '?').slice(0, 5).join(','), constraint };
       }
       if (timedOut || bridge.signal?.aborted) return { status: 'timeout', failureReason: '执行超时，结果未知，中止请求不保证执行已停止，不自动重发', constraint };
+      if (result?.stopReason === 'max-tokens') auditedTokenStop = activation.childId === reservedChildId;
       if (result?.stopReason === 'completed') {
         const outcome = { status: 'succeeded', result: output || '（执行完成，无文本输出）', constraint };
         // 只有成功终态且审计可读时才释放预留登记；其余终态保留，迟到调用仍受限。
@@ -1573,6 +1651,24 @@ export async function apply(ctx, config) {
         constraint,
       };
     } catch (e) {
+      if (!startAttempted) {
+        if (e?.code === 'EXEC_ABORTED') {
+          return {
+            status: 'failed',
+            notStarted: true,
+            childId: reservedChildId,
+            failureReason: '执行在启动前已中止（未启动执行单元）',
+            constraint,
+          };
+        }
+        return {
+          status: 'failed',
+          notStarted: true,
+          childId: reservedChildId,
+          failureReason: '启动前检查失败（未启动执行单元）：' + String(e?.message ?? e).slice(0, 200),
+          constraint,
+        };
+      }
       if (e?.code === 'EXEC_ABORTED') {
         // 不删除预留登记、不撤守卫：无法确认子 Agent 已停止时，迟到的调用仍必须受限。
         return {
@@ -1590,9 +1686,15 @@ export async function apply(ctx, config) {
       // dispose 可能永久挂起：有界释放，桥不能被 finally 拖死。释放结果不代表子 Agent 已停止，
       // 因此不据此撤销任何限制（登记与 guard 都保留）。
       const disposed = await attemptDispose(activation?.dispose, 5000);
+      if (auditedTokenStop && typeof activation?.dispose === 'function' && disposed === 'settled') {
+        lifecycleConfirmed = true;
+        execChildIds.delete(reservedChildId);
+        execTaskRoots.delete(reservedChildId);
+      }
       if (disposed === 'timeout') {
         try { console.warn('wangchao: 执行子 Agent dispose 超时，未确认停止；权限限制保持有效'); } catch {}
       }
+      // Experiment-only crash seam: durable, observed result exists; task-store still running.
       // 生命周期收尾：只有成功终态且审计可读才算 confirmed；超时/取消/异常/释放超时都进入
       // 未确认集合（卸载时据此保留守卫，重启时据此拒绝派发）。
       try {
@@ -1602,7 +1704,10 @@ export async function apply(ctx, config) {
           // 预检/登记/准入失败不能留下「任务→从未启动的子会话」归因（GAP-EXEC G6）。
           execChildIdByTask.delete(task.id);
         }
-        execLifecycle.end?.(reservedChildId, { confirmed: !startAttempted || (lifecycleConfirmed === true && disposed === 'settled') });
+        execLifecycle.end?.(reservedChildId, {
+          confirmed: !startAttempted || (lifecycleConfirmed === true && disposed === 'settled'),
+          reason: !startAttempted ? 'prestart-not-started' : null,
+        });
       } catch {}
     }
   };
@@ -1647,14 +1752,45 @@ export async function apply(ctx, config) {
     try {
       // 费用结算：从逐次请求账本按该执行子会话汇总，不再把成功任务硬编码成 0。
       // 任何一次请求没有 usage → 任务费用不可确认，按未知结算并暂停后续派发。
-      const childId = execChildIdByTask.get(task.id) ?? null;
-      const totals = childId && execBudget ? execBudget.totalsFor(childId) : null;
-      const known = totals !== null && totals.unknownCount === 0 && totals.reservedCount === 0;
-      if ((result?.status === 'succeeded' || result?.status === 'failed') && known) {
-        governance.settle(task.id, { known: true, actualEstimateUsd: totals.actualUsd });
+      if (result?.status === 'failed' && result?.notStarted === true) {
+        const childId = execChildIdByTask.get(task.id)
+          ?? (typeof result?.childId === 'string' && result.childId.startsWith('session-exec-') ? result.childId : null);
+        const totals = childId && execBudget ? execBudget.totalsFor(childId) : null;
+        const lcSummary = execLifecycle?.summary?.() ?? {};
+        const activeIds = execLifecycle?.activeChildIds?.() ?? ['unavailable'];
+        const unconfirmedIds = execLifecycle?.unconfirmedChildIds?.() ?? ['unavailable'];
+        const lcClean = lcSummary.corrupt === false
+          && lcSummary.persistError === null
+          && !activeIds.includes(childId)
+          && !unconfirmedIds.includes(childId);
+        const zeroVerified = childId !== null
+          && totals !== null
+          && totals.attempts === 0
+          && totals.unknownCount === 0
+          && totals.reservedCount === 0
+          && totals.actualUsd === 0
+          && lcClean;
+        if (zeroVerified) {
+          governance.settle(task.id, { known: true, actualEstimateUsd: 0 });
+        } else {
+          const settled = governance.settle(task.id, { known: false });
+          if (settled.status === 'unknown') scheduler?.pause?.('执行未启动但零费用证据不足，已暂停后续派发');
+          result = {
+            status: 'unknown',
+            failureReason: '启动前失败但零费用证据不足，按未知处理：' + String(result.failureReason ?? ''),
+            constraint: result.constraint ?? null,
+          };
+        }
       } else {
-        const settled = governance.settle(task.id, { known: false });
-        if (settled.status === 'unknown') scheduler?.pause?.('执行结果费用未知，已暂停后续派发');
+        const childId = execChildIdByTask.get(task.id) ?? null;
+        const totals = childId && execBudget ? execBudget.totalsFor(childId) : null;
+        const known = totals !== null && totals.unknownCount === 0 && totals.reservedCount === 0;
+        if ((result?.status === 'succeeded' || result?.status === 'failed') && known) {
+          governance.settle(task.id, { known: true, actualEstimateUsd: totals.actualUsd });
+        } else {
+          const settled = governance.settle(task.id, { known: false });
+          if (settled.status === 'unknown') scheduler?.pause?.('执行结果费用未知，已暂停后续派发');
+        }
       }
       governance.audit({ taskId: task.id, kind: 'outcome', detail: '执行结果：' + String(result?.status ?? 'unknown') });
     } catch {
@@ -1765,6 +1901,17 @@ export async function apply(ctx, config) {
     } else {
       execBudgetError = '未配置执行预算额度，逐次请求门禁未建立';
     }
+    // 国库旁路观察独立于预算门禁：即使 budgetLimitUsd=0 也要能看到首辅宿主通道的 usage。
+    // 只透传流，不 throw；安装失败只关闭观察，不影响任何现有门禁。
+    let disposeTreasuryUsage = null;
+    try {
+      disposeTreasuryUsage = treasuryUsage.install((event, fn) => ctx.root.on(event, fn));
+    } catch {}
+    // 卸载必须真正注销监听；重复卸载由 dispose 内部幂等处理。
+    ctx.effect(() => () => {
+      try { if (typeof disposeTreasuryUsage === 'function') disposeTreasuryUsage(); } catch {}
+      treasuryUsage.dispose();
+    }, 'wangchao: treasury usage observer');
     // 任务库缺失时不得当作全新库：未确认停止的执行或预算账本记录说明任务曾经存在，
     // 静默新建空库会让「结果未知」的执行失去对应任务记录，并允许重复派发。
     // 预算按账本内容判定（tasks.json 从未派发时本来就不存在，文件存在本身不够）；
@@ -2294,7 +2441,7 @@ export async function apply(ctx, config) {
           }
           return n;
         })(),
-        // P4-02：普通 agent 可见的 status 不暴露全局 unknownRecoveredAtStartup；
+        // 普通 agent 可见的 status 不暴露全局 unknownRecoveredAtStartup；
         // recoveryIncomplete 严格为布尔值，仅由顶层容器异常或当前实时授权会话的异常派生；
         // 索引不可用时通过 recoveryState='unavailable' 明确表达，避免字符串冒充布尔值。
         ...(() => {
@@ -2517,6 +2664,155 @@ export async function apply(ctx, config) {
         fetch: async () => json(await buildOverview()),
       }));
       // ---------- T4-A：跨会话项目状态 HTTP 接口（隔离候选树接线） ----------
+      // v0.6.0 WP01 国库：纯只读投影，复用既有预算实例与授权可见性，不新建账本写入器。
+      const buildTreasurySnapshot = async () => {
+        const vis = await resolveCensorateVisibility();
+        if (vis.revChanged || stateLoadIssue) {
+          // 授权变化时宁可让路由层返回 409，也不发陈旧数据。
+          throw Object.assign(new Error('授权规则已变化'), { code: 'STALE_AUTHORIZATION' });
+        }
+        const allowed = vis.allowedSessionIds instanceof Set ? vis.allowedSessionIds : new Set();
+        const scope = { isAllowed: (sid) => allowed.has(sid), revision: () => state.rulesRevision ?? 0 };
+        const raw = await treasurySources.snapshot({
+          scope,
+          execBudget,
+          governance,
+          gate: () => {
+            try { return execGate ? execGate.snapshot() : null; } catch { return null; }
+          },
+        });
+        const usage = treasuryUsage.snapshot();
+        const b = raw.budgets?.data ?? {};
+        const execData = b.execBudget?.data ?? null;
+        const govData = b.governance?.data ?? null;
+        const cm = raw.costMeter?.data ?? null;
+        const byRoleMap = new Map();
+        const byTaskMap = new Map();
+        let entries = [];
+        try {
+          if (execBudget && typeof execBudget.auditEntries === 'function') {
+            const got = await execBudget.auditEntries();
+            if (Array.isArray(got)) entries = got;
+          } else if (Array.isArray(execBudget?.auditEntries)) entries = execBudget.auditEntries;
+        } catch {}
+        // 任务授权：只有可见任务的条目进入明细与汇总；授权不可确认时整体置 null，不猜。
+        const visibleTaskIds = vis.visibleTaskIds instanceof Set ? vis.visibleTaskIds : null;
+        const taskScopeOk = vis.taskAuthFailed !== true && visibleTaskIds !== null;
+        const scopedEntries = taskScopeOk ? entries.filter((e) => {
+          if (!e || typeof e.taskId !== 'string') return true; // 首辅/翰林院条目没有 taskId
+          return visibleTaskIds.has(e.taskId);
+        }) : [];
+        for (const e of scopedEntries) {
+          const role = typeof e?.role === 'string' ? e.role : 'unattributed';
+          const taskId = typeof e?.taskId === 'string' ? e.taskId : null;
+          const amount = e?.status === 'settled'
+            ? (typeof e.actualUsd === 'number' ? e.actualUsd : null)
+            : (typeof e.estimateUsd === 'number' ? e.estimateUsd : null);
+          for (const [map, key] of [[byRoleMap, role], ...(taskId ? [[byTaskMap, taskId]] : [])]) {
+            const cur = map.get(key) ?? { key, count: 0, actualUsd: 0, hasAll: true };
+            cur.count += 1;
+            if (amount === null) cur.hasAll = false; else cur.actualUsd += amount;
+            map.set(key, cur);
+          }
+        }
+        const finalize = (map) => [...map.values()].map(({ key, count, actualUsd, hasAll }) => ({
+          key, count, actualUsd: hasAll ? actualUsd : null,
+        }));
+        // 预算汇总也必须按授权任务重算：不能拿账本全量合计，否则未授权任务的金额/条目数会漏进汇总。
+        let govEntries = [];
+        try {
+          const gs = governance && typeof governance.snapshot === 'function' ? governance.snapshot() : null;
+          if (Array.isArray(gs?.entries)) govEntries = gs.entries;
+        } catch {}
+        const scopedGov = taskScopeOk
+          ? govEntries.filter((e) => typeof e?.taskId === 'string' && visibleTaskIds.has(e.taskId))
+          : [];
+        const budgetSource = execBudget ? scopedEntries : (governance ? scopedGov : null);
+        const amountOf = (e) => {
+          if (e?.status === 'settled') {
+            const v = e.actualUsd ?? e.actualEstimateUsd;
+            return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+          }
+          return typeof e?.estimateUsd === 'number' && Number.isFinite(e.estimateUsd) && e.estimateUsd >= 0 ? e.estimateUsd : null;
+        };
+        const scopedSpend = (list) => {
+          const vals = list.map(amountOf);
+          if (vals.some((v) => v === null)) return null;
+          return vals.reduce((a, v) => a + v, 0);
+        };
+        const countOf = (s) => (Array.isArray(budgetSource) ? budgetSource.filter((e) => e?.status === s).length : null);
+        const reservedEntries = Array.isArray(budgetSource) ? budgetSource.filter((e) => e?.status === 'reserved') : [];
+        const reservedUsd = Array.isArray(budgetSource)
+          ? (reservedEntries.length ? scopedSpend(reservedEntries) : 0)
+          : null;
+        // 两个来源分列，绝不相加：预算账本按 attempt 结算；宿主观察是 llm/stream 的 usage 事实。
+        // 同一请求可能同时出现在两处，合并会造成重复计数。
+        const unattributed = usage.window.byRole.find((r) => r.key === 'unattributed') ?? null;
+        const todayCounters = cm?.today ?? null;
+        const currency = 'USD';
+        const byProviderModel = usage.window.byModel.map((m) => ({
+          key: m.key, calls: m.count, input: m.inputTokens, output: m.outputTokens,
+          cacheRead: m.cacheReadTokens, cacheWrite: m.cacheWriteTokens, cost: null,
+        }));
+        const observedNote = usage.installed
+          ? '宿主调用观察已安装（llm/stream 旁路），只记 usage 不结算'
+          : '宿主调用观察未安装，首辅宿主通道费用无法归因';
+        return {
+          ok: true,
+          generatedAt: raw.generatedAt,
+          revision: raw.revision,
+          sources: {
+            costMeter: { status: raw.costMeter?.status ?? 'unknown', observedAt: raw.costMeter?.observedAt ?? null, trust: raw.costMeter?.trust ?? 'local-estimate', note: raw.costMeter?.note ?? null },
+            budgets: { status: raw.budgets?.status ?? 'unknown', observedAt: raw.budgets?.observedAt ?? null, trust: raw.budgets?.trust ?? 'local-gate', note: raw.budgets?.note ?? null },
+            summaries: { status: raw.summaries?.status ?? 'unknown', observedAt: raw.summaries?.observedAt ?? null, trust: raw.summaries?.trust ?? 'local-estimate', note: raw.summaries?.note ?? null },
+            hostUsage: { status: usage.status, observedAt: usage.observedAt, trust: 'local-estimate', note: observedNote },
+            scope: { status: vis.scopeLimited ? 'partial' : 'ok', observedAt: raw.generatedAt, trust: 'authorization', note: vis.scopeLimited ? '授权范围不完整，未授权费用已排除且不显示存在性' : null },
+          },
+          costMeter: {
+            status: raw.costMeter?.status ?? 'unavailable',
+            date: cm?.date ?? null,
+            today: todayCounters ? { currency, ...todayCounters } : null,
+            last30Days: cm?.last30Days ?? null,
+            authorizedSessionRecords: cm?.authorizedSessionRecords ?? null,
+            note: raw.costMeter?.note ?? null,
+          },
+          budget: {
+            available: taskScopeOk && Array.isArray(budgetSource),
+            status: taskScopeOk ? (raw.budgets?.status ?? 'unavailable') : 'scope-unavailable',
+            limitUsd: taskScopeOk ? (execData?.limitUsd ?? govData?.limitUsd ?? null) : null,
+            usedUsd: Array.isArray(budgetSource) ? scopedSpend(budgetSource) : null,
+            reservedUsd,
+            reservedCount: countOf('reserved'),
+            settledCount: countOf('settled'),
+            unknownCount: countOf('unknown'),
+            halted: taskScopeOk ? b.gate?.data?.budget?.halted === true : null,
+            gateReady: taskScopeOk ? b.gate?.data?.ready === true : null,
+            note: raw.budgets?.note ?? null,
+          },
+          attribution: {
+            byRole: finalize(byRoleMap),
+            byTask: finalize(byTaskMap),
+            // 宿主观察按 500 条滚动窗口展示；生命周期计数单列，避免跨周期算 withoutUsage。
+            observedByRole: usage.window.byRole,
+            observedByModel: byProviderModel,
+            observed: usage.window,
+            observedLifetime: usage.lifetime,
+            unattributedUsd: null,
+            unattributedObserved: unattributed?.count ?? null,
+          },
+          summaries: raw.summaries?.data ?? null,
+          pricingNotes: 'cost/apiCost 是本地按价目折算的估算，不是平台账单；供应商实际扣费以平台账单为准。'
+            + '峰谷/节假日规则只对 DeepSeek 官方线路生效，且依赖已安装计价组件；本面板不重复维护价目。'
+            + '余额差分是快照差额，不等于单次任务扣费。unknown 不是 0，已超出授权范围的记录不计入。',
+        };
+      };
+      const treasuryRoutes = buildTreasuryRoutes({
+        treasury: buildTreasurySnapshot,
+        stateIssue: () => stateLoadIssue,
+        revision: () => state.rulesRevision ?? 0,
+        jsonResponse: json,
+      });
+      for (const route of treasuryRoutes) disposers.push(fetchSvc.register(route));
       // 适配器已在块外独立初始化（T4-C）；这里只按原认证机制注册路由。
       // 路由定义以纯函数构建（同路径只注册一次），index 只负责注册到宿主 fetchSvc。
       const projectRoutes = buildProjectRoutes({ projectHttp: projectHttpAdapter, stateIssue: () => stateLoadIssue, jsonResponse: json });
@@ -3330,7 +3626,10 @@ export async function apply(ctx, config) {
           };
           if (action === 'summon') {
             const r = await chiefSummon();
-            if (r?.ok && r.sessionId) return json({ ...r, summonedAtSeq: await latestSeqOf(r.sessionId) });
+            // chiefSummon 把会话 id 放在 chief.sessionId 里；顶层没有再补一份，
+            // 旧代码据此判断 r.sessionId 永远为 undefined，summonedAtSeq 基线也就永远不返回。
+            const sid = r?.sessionId ?? r?.chief?.sessionId ?? null;
+            if (r?.ok && sid) return json({ ...r, sessionId: sid, summonedAtSeq: await latestSeqOf(sid) });
             return json(r);
           }
           if (action === 'fresh') {
@@ -3351,7 +3650,8 @@ export async function apply(ctx, config) {
               if (!wFresh.ok) return json({ ok: false, fresh: false, error: '新开议事时清理旧首辅登记失败：' + (wFresh.error || '未知原因') }, 500);
             }
             const r = await chiefSummon();
-            return json(r?.ok ? { ...r, fresh: true, summonedAtSeq: -1, newSessionId: r.sessionId } : r);
+            const freshSid = r?.sessionId ?? r?.chief?.sessionId ?? null;
+            return json(r?.ok ? { ...r, sessionId: freshSid, fresh: true, summonedAtSeq: -1, newSessionId: freshSid } : r);
           }
           if (action === 'release') return json(await chiefRelease());
           return json({ ok: false, error: '未知 action：只支持 summon / fresh / release' }, 400);
@@ -3359,77 +3659,623 @@ export async function apply(ctx, config) {
       }));
       // v0.4.0-alpha 角色消息：一期只有 chief 有真实 agent 句柄；其余角色返回明确未启用。
       // 幂等委托 deliverOnce：内存态、5 分钟窗口、上限 1000，只挡重复提交，不跨重启。
-      // 真实模型五态诊断（只读，不触发任何模型调用，不返回凭据值）
+      // 真实模型五态诊断（只读，不触发任何模型调用，不返回凭据值）。
+      // 抽成函数供 /model-readiness 与都察院统一告警共用，避免两处判定口径漂移。
+      const buildModelReadiness = async () => {
+        const envName = cfg.realModelApiKeyEnv;
+        const cred = await probeCredential(envName);
+        const configPresent = !!(cfg.realModelProvider && cfg.realModelModel);
+        const gateSnap = execGate && typeof execGate.snapshot === 'function' ? execGate.snapshot() : null;
+        const budgetSnap = execBudget && typeof execBudget.snapshot === 'function' ? execBudget.snapshot() : null;
+        const readiness = assessRealModelReadiness({
+          credentialState: cred,
+          cfg: {
+            realModelProvider: cfg.realModelProvider, realModelModel: cfg.realModelModel,
+            realModelApiKeyEnv: cfg.realModelApiKeyEnv, realModelMaxTokens: cfg.realModelMaxTokens,
+            execAutoApprove: cfg.execAutoApprove, execEnabled: cfg.execEnabled,
+            observeOnly: cfg.observeOnly, censorateFreeze: state.censorateFreeze,
+          },
+          env: process.env,
+          budgetSnapshot: budgetSnap ?? undefined,
+          estimateUsd: cfg.realModelEstimateUsd ?? 0.001,
+          maxTokens: cfg.realModelMaxTokens,
+          allowedRoutes: stateDom.allowedRealRoutes,
+        });
+        const states = {
+          codeReady: true,
+          configPresent,
+          credentialPresent: cred.ok === true && cred.present === true,
+          callAuthorized: cfg.realModelEnabled === true && !!execGate && !!execBudget,
+          liveVerified: false, // 本版绝不声称已实测真实模型
+        };
+        // 旧五态 blocker 名称保留兼容（都察院/巡检按此判断）；细分 code 单列，不再压成一个名称。
+        const blockers = [];
+        if (!configPresent) blockers.push('config-incomplete');
+        if (!states.credentialPresent) blockers.push('credential-missing');
+        if (!states.callAuthorized) blockers.push('call-not-authorized');
+        const blockersDetailed = readiness.blockers.map((b) => b.code ?? b.name);
+        const gate = gateSnap ? {
+          available: true,
+          ready: gateSnap.ready === true,
+          closed: gateSnap.closed === true,
+          error: gateSnap.error ?? null,
+          halted: gateSnap.budget?.halted === true,
+          haltReason: gateSnap.budget?.haltReason ?? null,
+          lockHeld: gateSnap.fence?.lockHeld === true,
+          writerEpoch: gateSnap.fence?.epoch ?? gateSnap.writer?.writerEpoch ?? null,
+          maxAttemptsPerChild: gateSnap.maxAttemptsPerChild ?? gateSnap.budget?.maxAttemptsPerChild ?? null,
+          maxTotalTrialRequests: gateSnap.maxTotalTrialRequests ?? null,
+          trialRequestsUsed: Array.isArray(gateSnap.trialRequests) ? gateSnap.trialRequests.length : null,
+          maxSingleEstimateUsd: gateSnap.maxSingleEstimateUsd ?? null,
+          unknownCount: gateSnap.budget?.unknownCount ?? null,
+        } : { available: false, error: execBudgetError ?? (budgetLimitUsd > 0 ? '门禁未初始化' : '未配置执行预算额度') };
+        const budget = budgetSnap ? {
+          limitUsd: budgetSnap.limitUsd ?? null,
+          usedUsd: budgetSnap.usedUsd ?? null,
+          reservedUsd: budgetSnap.reservedUsd ?? null,
+          unknownCount: budgetSnap.unknownCount ?? null,
+          invalidCreatedAtCount: budgetSnap.invalidCreatedAtCount ?? null,
+          maxAttemptsPerChild: budgetSnap.maxAttemptsPerChild ?? null,
+          halted: budgetSnap.halted === true,
+          haltReason: budgetSnap.haltReason ?? null,
+        } : null;
+        return {
+          ok: true, states, blockers, blockersDetailed, checks: readiness.checks,
+          gate, budget,
+          // 宿主没有提供 provider/model 目录查询：明确返回 not-probed，绝不把「白名单命中」冒充「已注册」。
+          providerRegistered: 'not-probed',
+          modelListed: 'not-probed',
+          envNameValid: cred.ok === true, credentialSource: cred.source ?? null,
+          note: '五态彼此独立：代码/配置/凭据存在不等于已授权或已实测；本版无真实模型试运行证据。'
+            + ' provider/model 存在性未探测（宿主未暴露目录查询）；未返回任何凭据值。',
+        };
+      };
       disposers.push(fetchSvc.register({
         path: '/api/dsh-wangchao/model-readiness', methods: ['GET'], requestBody: 'buffered',
-        fetch: async () => {
-          const envName = cfg.realModelApiKeyEnv;
-          const cred = await probeCredential(envName);
-          const configPresent = !!(cfg.realModelProvider && cfg.realModelModel);
-          const gateSnap = execGate && typeof execGate.snapshot === 'function' ? execGate.snapshot() : null;
-          const budgetSnap = execBudget && typeof execBudget.snapshot === 'function' ? execBudget.snapshot() : null;
-          const readiness = assessRealModelReadiness({
-            credentialState: cred,
-            cfg: {
-              realModelProvider: cfg.realModelProvider, realModelModel: cfg.realModelModel,
-              realModelApiKeyEnv: cfg.realModelApiKeyEnv, realModelMaxTokens: cfg.realModelMaxTokens,
-              execAutoApprove: cfg.execAutoApprove, execEnabled: cfg.execEnabled,
-              observeOnly: cfg.observeOnly, censorateFreeze: state.censorateFreeze,
+        fetch: async () => json(await buildModelReadiness()),
+      }));
+      // ---------- v0.6.0 WP02 都察院统一告警（只读） ----------
+      // 投影复用既有授权可见性、国库投影与模型就绪口径；不新增执法/恢复/清锁能力。
+      const buildAnomalySnapshot = async () => {
+        const vis = await resolveCensorateVisibility();
+        if (vis.revChanged || stateLoadIssue) {
+          throw Object.assign(new Error('授权规则已变化'), { code: 'STALE_AUTHORIZATION' });
+        }
+        const censorView = projectCensorateView(vis);
+        const treasuryView = await buildTreasurySnapshot();
+        const modelView = await buildModelReadiness();
+        let gateSnap = null;
+        try { gateSnap = execGate && typeof execGate.snapshot === 'function' ? execGate.snapshot() : null; } catch {}
+        const writerView = anomalySources.readWriter(gateSnap);
+        const guardView = {
+          status: execGuard && execGuard.installed === true ? 'loaded' : 'unavailable',
+          rulesOk: null,
+          independentGuard: 'unavailable',
+          note: execGuard && execGuard.installed === true
+            ? '王朝 root 守卫已安装；独立 guard-remove 只挂 ctx.tools.guard，无路由/服务/日志，无法从运行时确认其规则与拦截'
+            : '王朝 root 守卫未安装，且独立 guard-remove 无可读状态',
+        };
+        let rescueService = null;
+        try {
+          const svc = ctx.get('sessionInherit');
+          rescueService = !!svc && typeof svc.handoff === 'function';
+        } catch { rescueService = null; }
+        const rescueView = rescueProbe.readRescue({ serviceAvailable: rescueService });
+        const findings = buildAnomalies({
+          censorate: censorView.report,
+          treasury: {
+            costMeter: { status: treasuryView.costMeter?.status, note: treasuryView.costMeter?.note },
+            budget: treasuryView.budget,
+            attribution: treasuryView.attribution,
+            summaries: {
+              status: treasuryView.sources?.summaries?.status,
+              note: treasuryView.sources?.summaries?.note ?? null,
             },
-            env: process.env,
-            budgetSnapshot: budgetSnap ?? undefined,
-            estimateUsd: cfg.realModelEstimateUsd ?? 0.001,
-            maxTokens: cfg.realModelMaxTokens,
-            allowedRoutes: stateDom.allowedRealRoutes,
+          },
+          model: {
+            configured: modelView.states?.configPresent === true,
+            credentialPresent: modelView.states?.credentialPresent === true,
+            // 五态的 liveVerified 恒为 false：凭据存在不等于供应商鉴权成功。
+            routeVerified: modelView.states?.liveVerified === true,
+            callSucceeded: null,
+          },
+          writer: writerView,
+          guard: guardView,
+          rescue: rescueView,
+          memory: (() => {
+            if (!memory) return { status: 'unavailable', note: memoryStoreError ?? '记忆库未就绪' };
+            try {
+              const snap = memory.snapshot();
+              const visible = visibleMemoryEntries(vis);
+              const visibleIds = new Set(visible.map((e) => e.id));
+              // 只统计授权可见范围内：不泄露未授权会话的冲突或锁定异常。
+              const conflicts = snap.conflicts.filter((c) => visibleIds.has(c.a) && visibleIds.has(c.b)).length;
+              const lockedAnomalies = visible.filter((e) => e.locked && (e.status === 'superseded' || e.status === 'invalid')).length;
+              return {
+                status: 'ok',
+                entries: visible.length,
+                conflicts,
+                locked: visible.filter((e) => e.locked).length,
+                lockedAnomalies,
+                indexStale: memoryIndex === null || indexIsStale(memoryIndex, visible, { authorizationRevision: state.rulesRevision ?? 0 }),
+              };
+            } catch {
+              return { status: 'unavailable', note: '记忆库快照读取失败' };
+            }
+          })(),
+          term: (() => {
+            try {
+              const cur = termStore.current();
+              const active = termStore.list().filter((t) => t.state === 'ACTIVE');
+              return {
+                state: cur?.state ?? null,
+                health: termHealth({ usageTokens: null, maxContextTokens: null }),
+                dualActive: active.length > 1,
+              };
+            } catch { return null; }
+          })(),
+        });
+        const tracked = anomalyTracker.update(findings, Date.now());
+        const vis2 = await resolveCensorateVisibility();
+        if (vis2.revChanged || stateLoadIssue) {
+          throw Object.assign(new Error('授权规则已变化'), { code: 'STALE_AUTHORIZATION' });
+        }
+        return {
+          ok: true,
+          generatedAt: Date.now(),
+          revision: state.rulesRevision ?? 0,
+          ...tracked,
+          sources: {
+            censorate: { status: censorView.report ? 'ok' : 'unavailable' },
+            treasury: { status: treasuryView.ok ? 'ok' : 'unavailable' },
+            model: { status: modelView.ok ? 'ok' : 'unavailable' },
+            writer: writerView,
+            guard: guardView,
+            rescue: rescueView,
+          },
+          scope: { limited: vis.scopeLimited === true },
+          note: '只读告警投影：不自动执法/恢复/清锁；已恢复项不计入活跃；'
+            + '证据只保留规则码与账本定位，不含正文/路径/凭据。',
+        };
+      };
+      const anomalyRoutes = buildAnomalyRoutes({
+        anomalies: buildAnomalySnapshot,
+        stateIssue: () => stateLoadIssue,
+        revision: () => state.rulesRevision ?? 0,
+        jsonResponse: json,
+      });
+      for (const route of anomalyRoutes) disposers.push(fetchSvc.register(route));
+      // ---------- v0.6.0 WP03 翰林院记忆核心（只读检索 + 受控写入） ----------
+      const memoryUnavailable = () => ({ ok: false, code: 'UNAVAILABLE', message: memoryStoreError ?? '记忆库未就绪' });
+      const memoryApi = memory ?? {
+        add: memoryUnavailable, verify: memoryUnavailable, setLock: memoryUnavailable,
+        supersede: memoryUnavailable, archive: memoryUnavailable, invalidate: memoryUnavailable,
+        conflicts: () => [], search: () => [], all: () => [], snapshot: () => ({ entries: 0, unavailable: true }),
+      };
+      /** 授权过滤：M4 规则全局可见；有会话归属的必须授权；无归属的仅限用户显式写入的全局记忆。 */
+      const visibleMemoryEntries = (vis) => {
+        const allowed = vis?.allowedSessionIds instanceof Set ? vis.allowedSessionIds : null;
+        if (!allowed) return [];
+        return memoryApi.all().filter((e) => {
+          if (e.layer === 'M4') return true;
+          const sid = e.sessionId ?? e.source?.sessionId ?? null;
+          if (sid) return allowed.has(sid);
+          // 无会话归属：只放用户显式写入的全局记忆；模型/系统写入必须有归属才能可见。
+          return e.actor === 'user';
+        });
+      };
+      const memoryRead = async (query) => {
+        const vis = await resolveCensorateVisibility();
+        if (vis.revChanged || stateLoadIssue) throw Object.assign(new Error('授权规则已变化'), { code: 'STALE_AUTHORIZATION' });
+        const visible = visibleMemoryEntries(vis);
+        const visibleIds = new Set(visible.map((e) => e.id));
+        // 有查询词时优先走派生索引（过期先重建）；其余过滤在结果上补齐，保持语义一致。
+        let rows;
+        if (query.q) {
+          if (memoryIndex === null || indexIsStale(memoryIndex, visible, { authorizationRevision: state.rulesRevision ?? 0 })) memoryIndex = buildMemoryIndex(visible, { authorizationRevision: state.rulesRevision ?? 0 });
+          let hit = queryIndex(visible, memoryIndex, {
+            q: query.q, projectId: query.projectId, sessionId: query.sessionId,
+            taskId: query.taskId, kind: query.type, limit: 200,
           });
-          const states = {
-            codeReady: true,
-            configPresent,
-            credentialPresent: cred.ok === true && cred.present === true,
-            callAuthorized: cfg.realModelEnabled === true && !!execGate && !!execBudget,
-            liveVerified: false, // 本版绝不声称已实测真实模型
-          };
-          // 旧五态 blocker 名称保留兼容（都察院/巡检按此判断）；细分 code 单列，不再压成一个名称。
-          const blockers = [];
-          if (!configPresent) blockers.push('config-incomplete');
-          if (!states.credentialPresent) blockers.push('credential-missing');
-          if (!states.callAuthorized) blockers.push('call-not-authorized');
-          const blockersDetailed = readiness.blockers.map((b) => b.code ?? b.name);
-          const gate = gateSnap ? {
-            available: true,
-            ready: gateSnap.ready === true,
-            closed: gateSnap.closed === true,
-            error: gateSnap.error ?? null,
-            halted: gateSnap.budget?.halted === true,
-            haltReason: gateSnap.budget?.haltReason ?? null,
-            lockHeld: gateSnap.fence?.lockHeld === true,
-            writerEpoch: gateSnap.fence?.epoch ?? gateSnap.writer?.writerEpoch ?? null,
-            maxAttemptsPerChild: gateSnap.maxAttemptsPerChild ?? gateSnap.budget?.maxAttemptsPerChild ?? null,
-            maxTotalTrialRequests: gateSnap.maxTotalTrialRequests ?? null,
-            trialRequestsUsed: Array.isArray(gateSnap.trialRequests) ? gateSnap.trialRequests.length : null,
-            maxSingleEstimateUsd: gateSnap.maxSingleEstimateUsd ?? null,
-            unknownCount: gateSnap.budget?.unknownCount ?? null,
-          } : { available: false, error: execBudgetError ?? (budgetLimitUsd > 0 ? '门禁未初始化' : '未配置执行预算额度') };
-          const budget = budgetSnap ? {
-            limitUsd: budgetSnap.limitUsd ?? null,
-            usedUsd: budgetSnap.usedUsd ?? null,
-            reservedUsd: budgetSnap.reservedUsd ?? null,
-            unknownCount: budgetSnap.unknownCount ?? null,
-            invalidCreatedAtCount: budgetSnap.invalidCreatedAtCount ?? null,
-            maxAttemptsPerChild: budgetSnap.maxAttemptsPerChild ?? null,
-            halted: budgetSnap.halted === true,
-            haltReason: budgetSnap.haltReason ?? null,
-          } : null;
+          if (query.status) hit = hit.filter((e) => e.status === query.status);
+          if (Number.isFinite(query.from)) hit = hit.filter((e) => e.updatedAt >= query.from);
+          if (Number.isFinite(query.to)) hit = hit.filter((e) => e.updatedAt <= query.to);
+          rows = hit.slice(0, Math.min(100, Math.max(1, Number(query.limit) || 50)));
+        } else {
+          rows = searchEntries(visible, query);
+        }
+        const counts = { active: 0, candidate: 0, superseded: 0, archived: 0, invalid: 0, locked: 0 };
+        for (const e of rows) {
+          counts[e.status] = (counts[e.status] ?? 0) + 1;
+          if (e.locked) counts.locked += 1;
+        }
+        // 冲突计数只统计授权可见范围内的条目，不泄露未授权会话的存在性。
+        const conflicts = memoryApi.conflicts()
+          .filter((c) => visibleIds.has(c.a) && visibleIds.has(c.b)).length;
+        return {
+          total: rows.length,
+          counts,
+          conflicts,
+          entries: rows.map((e) => ({
+            id: e.id, layer: e.layer, type: e.type, status: e.status, verified: e.verified,
+            projectId: e.projectId, sessionId: e.sessionId ?? e.source?.sessionId ?? null,
+            title: e.title, content: e.content, version: e.version,
+            supersedes: e.supersedes, supersededBy: e.supersededBy,
+            locked: e.locked, actor: e.actor, createdAt: e.createdAt, updatedAt: e.updatedAt,
+            source: e.source, changeReason: e.changeReason ?? null, score: e.score,
+          })),
+        };
+      };
+      const memoryPack = async (goal = null) => {
+        const vis = await resolveCensorateVisibility();
+        if (vis.revChanged || stateLoadIssue) throw Object.assign(new Error('授权规则已变化'), { code: 'STALE_AUTHORIZATION' });
+        const visible = visibleMemoryEntries(vis);
+        const facts = visible.filter((e) => e.type === 'Fact' && e.status === 'active');
+        const decisions = visible.filter((e) => e.type === 'Decision' && e.status === 'active');
+        const openHypotheses = visible.filter((e) => e.type === 'Hypothesis' && e.status === 'candidate');
+        const ruleIds = visible.filter((e) => e.layer === 'M4').map((e) => e.id);
+        const decisionIds = decisions.map((e) => e.id);
+        const anchors = visible.filter((e) => e.layer === 'M0' && e.source?.sessionId)
+          .map((e) => ({ sessionId: e.source.sessionId, seq: e.source.seq, kind: e.source.kind }));
+        let summaries = [];
+        try {
+          const allowed = vis.allowedSessionIds;
+          for (const [sid, versions] of Object.entries(state.summaries ?? {})) {
+            if (!(allowed instanceof Set) || !allowed.has(sid) || !Array.isArray(versions) || versions.length === 0) continue;
+            const v = versions[versions.length - 1];
+            summaries.push({ sessionId: sid, versionId: v?.id, fromSeq: v?.fromSeq, toSeq: v?.toSeq, model: v?.model });
+          }
+        } catch {}
+        let openTasks = [];
+        try {
+          if (workStore) {
+            const list = await workStore.list();
+            openTasks = list.filter((t) => t && t.status !== 'done' && t.status !== 'failed' && t.status !== 'cancelled')
+              .map((t) => ({ id: t.id, title: t.content, status: t.status }));
+          }
+        } catch {}
+        const risks = (projectCensorateView(vis).report?.findings ?? [])
+          .filter((f) => f.severity === 'violation' || f.severity === 'unknown')
+          .map((f) => ({ code: f.code, detail: f.detail, severity: f.severity }));
+        const evidence = visible.map((e) => e.source).filter(Boolean);
+        return buildRelayPack({
+          goal, facts, decisions, openTasks, risks, anchors, summaries, evidence,
+          openHypotheses, ruleIds, decisionIds,
+          authorizationRevision: state.rulesRevision ?? 0,
+          now: Date.now(),
+        });
+      };
+      const memoryRoutes = buildMemoryRoutes({
+        memory: memoryApi,
+        read: memoryRead,
+        pack: () => memoryPack(null),
+        stateIssue: () => stateLoadIssue,
+        revision: () => state.rulesRevision ?? 0,
+        jsonResponse: json,
+      });
+      for (const route of memoryRoutes) disposers.push(fetchSvc.register(route));
+      // 记忆派生视图：上下文编译、历史时点查询、索引状态/重建、整理队列。全部只读（重建只动内存索引）。
+      const memoryVisible = async () => {
+        const vis = await resolveCensorateVisibility();
+        if (vis.revChanged || stateLoadIssue) {
+          throw Object.assign(new Error('授权规则已变化'), { code: 'STALE_AUTHORIZATION' });
+        }
+        return { vis, entries: visibleMemoryEntries(vis) };
+      };
+      const memoryGuard = (fn) => async (request) => {
+        if (stateLoadIssue) return json({ ok: false, error: '宿主状态不可用' }, 503);
+        try { return await fn(request); } catch (e) {
+          if (e && e.code === 'STALE_AUTHORIZATION') return json({ ok: false, error: '授权已变化，请重试' }, 409);
+          return json({ ok: false, error: '记忆操作失败' }, 500);
+        }
+      };
+      disposers.push(fetchSvc.register({
+        path: '/api/dsh-wangchao/memory/context', methods: ['GET'], requestBody: 'buffered',
+        fetch: memoryGuard(async (request) => {
+          const u = new URL(request.url, 'http://localhost');
+          const { entries } = await memoryVisible();
+          let tasks = [];
+          try {
+            if (workStore) tasks = (await workStore.list()).map((t) => ({ id: t.id, title: t.content, status: t.status }));
+          } catch {}
+          const revision = state.rulesRevision ?? 0;
+          // 运行时没有宪章正文：P0 只传规则版本摘要与系统安全不变量，不泄露具体允许/排除项。
+          // 制度文本统一来自宪章正文（与 successionView 同源）。
+          const rules = [`授权规则版本 ${revision}`, ...charterRules()];
+          const out = compileContext({
+            entries, tasks, rules, query: u.searchParams.get('q') ?? '',
+            authorizationRevision: revision, expectedRevision: revision,
+          });
+          return json({ ok: true, context: out });
+        }),
+      }));
+      disposers.push(fetchSvc.register({
+        path: '/api/dsh-wangchao/memory/as-of', methods: ['GET'], requestBody: 'buffered',
+        fetch: memoryGuard(async (request) => {
+          const u = new URL(request.url, 'http://localhost');
+          const at = Number(u.searchParams.get('at'));
+          const mode = u.searchParams.get('mode') === 'known' ? 'known' : 'effective';
+          if (!Number.isSafeInteger(at) || at <= 0) return json({ ok: false, error: 'at 必须是毫秒时间戳' }, 400);
+          const { entries } = await memoryVisible();
+          const rows = queryAsOf(entries, at, mode);
           return json({
-            ok: true, states, blockers, blockersDetailed, checks: readiness.checks,
-            gate, budget,
-            // 宿主没有提供 provider/model 目录查询：明确返回 not-probed，绝不把「白名单命中」冒充「已注册」。
-            providerRegistered: 'not-probed',
-            modelListed: 'not-probed',
-            envNameValid: cred.ok === true, credentialSource: cred.source ?? null,
-            note: '五态彼此独立：代码/配置/凭据存在不等于已授权或已实测；本版无真实模型试运行证据。'
-              + ' provider/model 存在性未探测（宿主未暴露目录查询）；未返回任何凭据值。',
+            ok: true, at, mode, total: rows.length,
+            entries: rows.map((e) => ({
+              id: e.id, layer: e.layer, kind: e.kind ?? e.type, lifecycle: e.lifecycle ?? e.status,
+              content: e.content, validAt: e.validAt, invalidAt: e.invalidAt, createdAt: e.createdAt, supersedes: e.supersedes,
+            })),
           });
+        }),
+      }));
+      disposers.push(fetchSvc.register({
+        path: '/api/dsh-wangchao/memory/index', methods: ['GET'], requestBody: 'buffered',
+        fetch: memoryGuard(async () => {
+          const { entries } = await memoryVisible();
+          const stale = memoryIndex === null || indexIsStale(memoryIndex, entries, { authorizationRevision: state.rulesRevision ?? 0 });
+          return json({
+            ok: true,
+            index: {
+              version: memoryIndex?.version ?? null, builtAt: memoryIndex?.builtAt ?? null,
+              watermark: memoryIndex?.watermark ?? null, entryCount: memoryIndex?.entryCount ?? null, stale,
+            },
+          });
+        }),
+      }));
+      disposers.push(fetchSvc.register({
+        path: '/api/dsh-wangchao/memory/index/rebuild', methods: ['POST'], requestBody: 'buffered',
+        fetch: memoryGuard(async () => {
+          const { entries } = await memoryVisible();
+          memoryIndex = buildMemoryIndex(entries, { authorizationRevision: state.rulesRevision ?? 0 });
+          return json({
+            ok: true,
+            index: {
+              version: memoryIndex.version, builtAt: memoryIndex.builtAt,
+              watermark: memoryIndex.watermark, entryCount: memoryIndex.entryCount, stale: false,
+            },
+          });
+        }),
+      }));
+      disposers.push(fetchSvc.register({
+        path: '/api/dsh-wangchao/memory/jobs', methods: ['GET'], requestBody: 'buffered',
+        fetch: memoryGuard(async () => {
+          if (!memoryJobs) return json({ ok: false, error: memoryJobsError ?? '整理队列不可用' }, 503);
+          return json({ ok: true, jobs: memoryJobs.list(), checkpoint: memoryJobs.checkpoint() });
+        }),
+      }));
+      // ---------- v0.6.0 WP04 首辅任期与换届 ----------
+      // 旧任期写入门禁：非 ACTIVE 任期不得继续提交权威记忆。
+      const termWriteGate = (fn) => (...args) => {
+        const cur = termStore.current();
+        if (cur && cur.state !== 'ACTIVE') {
+          return { ok: false, code: 'TERM_NOT_ACTIVE', message: `当前任期状态 ${cur.state}，拒绝写入权威记忆` };
+        }
+        return fn(...args);
+      };
+      memoryApi.add = termWriteGate(memoryApi.add);
+      memoryApi.verify = termWriteGate(memoryApi.verify);
+      memoryApi.supersede = termWriteGate(memoryApi.supersede);
+      memoryApi.archive = termWriteGate(memoryApi.archive);
+      memoryApi.invalidate = termWriteGate(memoryApi.invalidate);
+      memoryApi.setLock = termWriteGate(memoryApi.setLock);
+      /** 交接包新鲜度：授权版本变化、任期/引用不匹配、或准备后新增记忆，都视为快照失效。 */
+      const handoffFresh = () => {
+        const h = state.termHandoff;
+        if (!h || !h.pack) return { ok: false, code: 'NO_HANDOFF', error: '缺少交接包' };
+        if (h.archived === true) return { ok: false, code: 'STALE_HANDOFF', error: '交接包已归档，不可复用' };
+        const cur = termStore.current();
+        if (!cur) return { ok: false, code: 'NO_TERM', error: '当前没有任期' };
+        if (h.termId !== cur.id) return { ok: false, code: 'STALE_HANDOFF', error: '交接包属于其他任期，不可复用' };
+        if (h.id !== cur.handoffRef) return { ok: false, code: 'STALE_HANDOFF', error: '交接包引用与当前任期不一致' };
+        if (h.pack.authorizationRevision !== (state.rulesRevision ?? 0)) {
+          return { ok: false, code: 'STALE_HANDOFF', error: '交接快照的授权版本已过期，请重新准备' };
+        }
+        const at = Number.isFinite(h.at) ? h.at : 0;
+        const newer = memoryApi.all().filter((e) => Number.isFinite(e.updatedAt) && e.updatedAt > at);
+        if (newer.length > 0) {
+          return { ok: false, code: 'STALE_HANDOFF', error: `交接准备后新增或更新了 ${newer.length} 条记忆，原交接快照已失效，请重新准备` };
+        }
+        return { ok: true };
+      };
+      /** 任期时间窗的费用引用：只计数，不求和、不重复结算。 */
+      const costWindowOf = async (cur) => {
+        if (!cur) return null;
+        let entries = [];
+        try {
+          entries = execBudget && typeof execBudget.auditEntries === 'function' ? await execBudget.auditEntries() : [];
+        } catch { entries = []; }
+        const list = Array.isArray(entries) ? entries : [];
+        const inWindow = list.filter((e) => Number.isFinite(e?.createdAt)
+          && e.createdAt >= (cur.startedAt ?? 0)
+          && (!Number.isFinite(cur.endedAt) || e.createdAt <= cur.endedAt));
+        return {
+          termId: cur.id,
+          startedAt: cur.startedAt,
+          endedAt: cur.endedAt ?? null,
+          entries: inWindow.length,
+          settled: inWindow.filter((e) => e.status === 'settled').length,
+          unknown: inWindow.filter((e) => e.status === 'unknown').length,
+          note: '只读引用：按任期时间窗计数，不求和、不重复结算；账本 entry 没有原生 termId 字段。',
+        };
+      };
+      const termApi = {
+        async snapshot() {
+          const cur = termStore.current();
+          const list = termStore.list();
+          const health = termHealth({ usageTokens: null, maxContextTokens: null });
+          return {
+            current: cur ? {
+              id: cur.id, name: cur.name, seq: cur.seq, epoch: cur.epoch,
+              state: cur.state, stateLabel: TERM_STATE_LABELS[cur.state] ?? cur.state,
+              startedAt: cur.startedAt, endedAt: cur.endedAt, model: cur.model, provider: cur.provider,
+              sessionId: cur.sessionId, retireReason: cur.retireReason,
+              handoffRef: cur.handoffRef, validationRef: cur.validationRef,
+              authorizationRevision: cur.authorizationRevision,
+            } : null,
+            health,
+            handoff: state.termHandoff ? {
+              id: state.termHandoff.id, at: state.termHandoff.at, termId: state.termHandoff.termId,
+              authorizationRevision: state.termHandoff.pack?.authorizationRevision ?? null,
+              integrityOk: verifyRelayPackIntegrity(state.termHandoff.pack),
+              fresh: handoffFresh().ok === true,
+            } : null,
+            cost: await costWindowOf(cur),
+            counts: { total: list.length, retired: list.filter((t) => t.state === 'RETIRED').length },
+            audit: termStore.audit().slice(-20),
+            note: '姓名只作展示，不是权限凭证；宿主未提供上下文窗口容量时健康状态为 unknown。',
+          };
+        },
+        async begin({ name = null, model = null, provider = null } = {}) {
+          const r = termStore.begin({ name, model, provider, authorizationRevision: state.rulesRevision ?? 0 });
+          if (!r.ok) return r;
+          const w = persistState();
+          return { ...r, persisted: w.ok, error: w.ok ? null : w.error };
+        },
+        async prepare() {
+          const cur = termStore.current();
+          if (!cur) return { ok: false, code: 'NO_TERM', error: '当前没有任期' };
+          const pack = await memoryPack('首辅换届交接');
+          if (!verifyRelayPackIntegrity(pack)) return { ok: false, code: 'PACK_INVALID', error: '交接包完整性校验失败' };
+          const id = `termhandoff-${Date.now()}`;
+          const prev = state.termHandoff;
+          state.termHandoff = { id, at: Date.now(), termId: cur.id, pack };
+          const r = termStore.prepare({ handoffRef: id });
+          if (!r.ok) { state.termHandoff = prev; return r; }
+          const w = persistState();
+          return { ok: w.ok, term: termStore.current(), handoffId: id, error: w.ok ? null : w.error };
+        },
+        async validate() {
+          const cur = termStore.current();
+          if (!cur) return { ok: false, code: 'NO_TERM', error: '当前没有任期' };
+          const pack = state.termHandoff?.pack ?? null;
+          const vis = await resolveCensorateVisibility();
+          const entries = visibleMemoryEntries(vis);
+          const result = evaluateSuccession({
+            pack, entries,
+            allowedSessionIds: vis.allowedSessionIds,
+            authorizationRevision: state.rulesRevision ?? 0,
+            integrityOk: pack ? verifyRelayPackIntegrity(pack) : false,
+          });
+          // 交接准备后若有新事件，原快照失效：验收直接失败，不做「拿旧快照过验收」。
+          const fresh = handoffFresh();
+          const checks = [
+            fresh.ok
+              ? { id: 'handoff-fresh', pass: true, detail: null }
+              : { id: 'handoff-fresh', pass: false, detail: fresh.error },
+            ...result.checks,
+          ];
+          const passed = fresh.ok && result.ok;
+          const r = termStore.validate({ passed, validationRef: passed ? `val-${Date.now()}` : null });
+          if (r.ok || r.code === 'VALIDATION_FAILED') {
+            const w = persistState();
+            if (!w.ok) return { ok: false, error: w.error };
+          }
+          return {
+            ok: passed && r.ok, checks,
+            failures: checks.filter((c) => !c.pass).map((c) => c.id),
+            term: termStore.current(),
+          };
+        },
+        async switchTerm({ newChief = null, reason = null } = {}) {
+          const cur = termStore.current();
+          if (!cur) return { ok: false, code: 'NO_TERM' };
+          const fresh = handoffFresh();
+          if (!fresh.ok) return fresh;
+          const r = termStore.switchTerm({ actor: 'user', reason, newChief });
+          if (!r.ok) return r;
+          // 换届完成后归档旧交接包：下一任不得复用。
+          if (state.termHandoff) state.termHandoff = { ...state.termHandoff, archived: true, archivedAt: Date.now() };
+          const w = persistState();
+          return { ...r, persisted: w.ok, error: w.ok ? null : w.error };
+        },
+        /** 继任初始化只读视图：复用上下文编译器与接力包，验收前不授予写能力。 */
+        async successionView() {
+          const vis = await resolveCensorateVisibility();
+          if (vis.revChanged || stateLoadIssue) throw Object.assign(new Error('授权规则已变化'), { code: 'STALE_AUTHORIZATION' });
+          const entries = visibleMemoryEntries(vis);
+          const pack = await memoryPack('继任初始化');
+          const revision = state.rulesRevision ?? 0;
+          // 制度文本统一来自宪章正文，不复制访问控制配置。
+          const rules = [`授权规则版本 ${revision}`, ...charterRules()];
+          const ctxOut = compileContext({
+            entries,
+            tasks: (pack.openTasks ?? []).map((t) => ({ id: t.id, title: t.title, status: t.status })),
+            rules, authorizationRevision: revision, expectedRevision: revision,
+          });
+          return {
+            ok: true,
+            readOnly: true,
+            pack: {
+              goal: pack.goal,
+              facts: pack.facts.length, decisions: pack.decisions.length,
+              openTasks: pack.openTasks.length, openHypotheses: pack.openHypotheses.length,
+              anchors: pack.anchors.length, ruleIds: pack.ruleIds.length,
+              authorizationRevision: pack.authorizationRevision, integrity: pack.integrity,
+            },
+            context: {
+              version: ctxOut.version, blocked: ctxOut.blocked, conflicts: ctxOut.conflicts,
+              tokens: ctxOut.tokens, truncated: ctxOut.truncated,
+              injectionSuspects: ctxOut.injectionSuspects, manifest: ctxOut.manifest.slice(0, 50),
+            },
+            note: '继任初始化只读视图：验收通过前不授予写能力；制度文本只来自规则版本摘要与系统不变量。',
+          };
+        },
+        async block({ actor = 'user', reason = null } = {}) {
+          const r = termStore.transition({ to: 'BLOCKED', actor, reason });
+          if (r.ok) persistState();
+          return r;
+        },
+        async history() {
+          return termStore.history().map((t) => ({
+            id: t.id, name: t.name, seq: t.seq, startedAt: t.startedAt, endedAt: t.endedAt,
+            model: t.model, provider: t.provider, state: t.state,
+            retireReason: t.retireReason, handoffRef: t.handoffRef, validationRef: t.validationRef,
+          }));
+        },
+      };
+      const termRoutes = buildTermRoutes({
+        term: termApi,
+        stateIssue: () => stateLoadIssue,
+        revision: () => state.rulesRevision ?? 0,
+        jsonResponse: json,
+      });
+      for (const route of termRoutes) disposers.push(fetchSvc.register(route));
+      // ---------- v0.6.0 WP05 统一奏折收件箱与宪章 ----------
+      // 只读投影：消费各模块权威状态，不建第二套审批库；审批仍在原模块完成。
+      disposers.push(fetchSvc.register({
+        path: '/api/dsh-wangchao/inbox', methods: ['GET'], requestBody: 'buffered',
+        fetch: async () => {
+          if (stateLoadIssue) return json({ ok: false, error: '宿主状态不可用' }, 503);
+          const revBefore = state.rulesRevision ?? 0;
+          try {
+            const vis = await resolveCensorateVisibility();
+            if (vis.revChanged || stateLoadIssue) return json({ ok: false, error: '授权已变化，请重试' }, 409);
+            const anomalies = await buildAnomalySnapshot();
+            const term = await termApi.snapshot();
+            const mem = await memoryRead({ limit: 1 });
+            const treasury = await buildTreasurySnapshot();
+            let tasks = [];
+            try {
+              if (workStore) tasks = (await workStore.list()).map((t) => ({ id: t.id, content: t.content, status: t.status, updatedAt: t.updatedAt }));
+            } catch {}
+            const box = buildInbox({
+              anomalies, term,
+              memory: { conflicts: mem.conflicts, entries: mem.total },
+              treasury: { budget: treasury.budget, costMeter: treasury.costMeter },
+              tasks, now: Date.now(),
+            });
+            if ((state.rulesRevision ?? 0) !== revBefore) return json({ ok: false, error: '授权已变化，请重试' }, 409);
+            return json({ ok: true, ...box });
+          } catch (e) {
+            if (e && e.code === 'STALE_AUTHORIZATION') return json({ ok: false, error: '授权已变化，请重试' }, 409);
+            return json({ ok: false, error: '收件箱不可用' }, 500);
+          }
+        },
+      }));
+      disposers.push(fetchSvc.register({
+        path: '/api/dsh-wangchao/charter', methods: ['GET'], requestBody: 'buffered',
+        fetch: async () => {
+          if (stateLoadIssue) return json({ ok: false, error: '宿主状态不可用' }, 503);
+          return json({ ok: true, charter: charterView({ rulesRevision: state.rulesRevision, rulesEpoch: state.rulesEpoch }) });
         },
       }));
       const hanlinAborts = new Map();   // requestId → { controller, at }；仅内存态，重启即失效
@@ -3481,8 +4327,14 @@ export async function apply(ctx, config) {
           }
           let body = {};
           try { body = await request.json(); } catch { return json({ ok: false, error: '请求体不是有效 JSON' }, 400); }
+          // 真实模型路径才需要 llm 服务。隔离 fake 路径改走本地确定性摘要，不依赖宿主 adapter：
+          // 真实 DSH 宿主没有 fake provider adapter，旧实现会对 llm.prepareCall({provider:'fake'})
+          // 直接报 "no adapter registered for provider \"fake\""，把整条隔离摘要路由变成 502。
+          const useRealModel = cfg.realModelEnabled === true;
           const llm = ctx.get('llm');
-          if (!llm || typeof llm.prepareCall !== 'function') return json({ ok: false, error: 'llm 服务不可用' }, 503);
+          if (useRealModel && (!llm || typeof llm.prepareCall !== 'function')) {
+            return json({ ok: false, code: 'llm-unavailable', error: 'llm 服务不可用' }, 503);
+          }
           const now = Date.now();
           const applied = appliedSessionsForDateDetailed(state.summaryRuns, now);
           if (applied.incomplete) return json({ ok: false, code: 'coverage-incomplete', error: '摘要覆盖记录不完整，拒绝生成' }, 503);
@@ -3542,12 +4394,16 @@ export async function apply(ctx, config) {
           const filteredRuns = {};
           for (const sid of allowedIds) if (state.summaryRuns?.[sid] !== undefined) filteredRuns[sid] = state.summaryRuns[sid];
           const filteredState = { ...state, summaryRuns: filteredRuns };
-          const runner = async ({ stats }) => {
-            const useReal = cfg.realModelEnabled === true;
+          // 隔离 fake 路由（isolatedTestExecution + hanlinProvider=fake）不走 llm：
+          // runner 置 null，让 generateHanlinDigest 走它内置的确定性摘要
+          // （source='deterministic'、model=null、fallback=true）。既不调真实模型，
+          // 也不伪造模型输出；来源在审计与 UI 上都可归因。
+          // 真实模型路径（realModelEnabled===true）完全不变：仍经 llm + 预算与身份门禁。
+          const runner = useRealModel ? async ({ stats }) => {
             const prepared = await llm.prepareCall({
-              provider: useReal ? cfg.realModelProvider : 'fake',
-              model: useReal ? cfg.realModelModel : 'fake-1',
-              maxTokens: useReal ? (cfg.realModelMaxTokens ?? 512) : 512,
+              provider: cfg.realModelProvider,
+              model: cfg.realModelModel,
+              maxTokens: cfg.realModelMaxTokens ?? 512,
             });
             if (controller.signal.aborted) throw new Error('摘要已取消');
             // prepareCall 在途冻结/撤权：不启动模型流
@@ -3567,10 +4423,10 @@ export async function apply(ctx, config) {
               assertHanlinAllowed();
               if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text;
             }
-            if (!text.trim()) throw new Error('模型未返回正文文本（provider=' + (useReal ? cfg.realModelProvider : 'fake') + '，可能思考占用输出额度或响应无 text 块）');
-            // 归因使用服务端实际下发的 provider/model（useReal 来自配置，不接受请求体覆盖）
-            return { text, source: useReal ? cfg.realModelProvider : 'fake', model: useReal ? cfg.realModelModel : 'fake-1' };
-          };
+            if (!text.trim()) throw new Error('模型未返回正文文本（provider=' + cfg.realModelProvider + '，可能思考占用输出额度或响应无 text 块）');
+            // 归因使用服务端实际下发的 provider/model（useRealModel 来自配置，不接受请求体覆盖）
+            return { text, source: cfg.realModelProvider, model: cfg.realModelModel };
+          } : null;
           try {
             const out = await generateHanlinDigest({ state: filteredState, now, sessionIds: allowedIds, runner, force: body.force === true });
             if (!out.ok) {
@@ -3589,6 +4445,8 @@ export async function apply(ctx, config) {
               dateKey: out.dateKey,
               cached: out.cached === true,
               generation: out.cached === true ? 'reused' : 'generated',
+              // 归因：生成主体。deterministic = 本地确定性统计，未调用模型（非伪造模型输出）。
+              generatedBy: out.draft?.fallback === true ? 'deterministic' : 'model',
               source: typeof out.draft?.source === 'string' ? out.draft.source : null,
               model: typeof out.draft?.model === 'string' ? out.draft.model : null,
               appliedSessions: allowedIds.length,
@@ -3701,7 +4559,23 @@ export async function apply(ctx, config) {
         const llm = ctx.get('llm');
         if (!llm || typeof llm.prepareCall !== 'function') throw new Error('llm 服务不可用');
         if (signal?.aborted) throw new Error('分析已取消');
-        const prepared = await llm.prepareCall({ provider: servedProvider, model: servedModel, maxTokens: servedMaxTokens });
+        // 隔离 fake 路由与翰林院摘要同源问题：真实宿主没有 provider "fake" 的 adapter，
+        // prepareCall 会抛「no adapter registered for provider "fake"」。这属于「该路由在本宿主
+        // 不可用」，必须报成可识别的不可用状态 + 配置指引，不能伪装成供应商故障、也不能伪造分析正文。
+        let prepared;
+        try {
+          prepared = await llm.prepareCall({ provider: servedProvider, model: servedModel, maxTokens: servedMaxTokens });
+        } catch (e) {
+          const raw = String(/** @type {any} */ (e)?.message ?? e);
+          if (servedProvider === 'fake') {
+            throw Object.assign(new Error(
+              '首辅分析不可用：本宿主没有注册 provider "fake" 的适配器，隔离假模型路由只能在离线测试中使用。'
+              + '真实分析请启用真实模型路由（realModelEnabled + 凭据 + 预算门禁），否则本功能保持不可用。'
+              + '原始错误：' + raw.slice(0, 160),
+            ), { code: 'fake-adapter-missing' });
+          }
+          throw e;
+        }
         if (signal?.aborted) throw new Error('分析已取消');
         assertAllowed();
         const prompt = '你是王朝首辅。只根据给定 JSON 做简短、可核对的态势分析；不得猜测未给出的会话正文。\n'
@@ -3730,7 +4604,7 @@ export async function apply(ctx, config) {
         requestBody: 'buffered',
         fetch: async (request) => {
           if (cfg.chiefAnalysisEnabled !== true) return json({ ok: false, code: 'disabled', error: '首辅分析未启用' }, 403);
-          // 真实路由准入必须在占用 requestId / 建立运行状态之前完成（P2-2：被拒请求不得污染幂等状态）。
+          // 真实路由准入必须在占用 requestId / 建立运行状态之前完成（被拒请求不得污染幂等状态）。
           let servedProvider = 'fake';
           let servedModel = 'fake-1';
           let servedMaxTokens = 512;
@@ -3826,6 +4700,9 @@ export async function apply(ctx, config) {
           } catch (error) {
             res = failAnalysis(chiefAnalysisState, { requestId: requestKey, attempt: begun.attempt, error });
             if (error?.code === 'audit-failed') res.code = 'audit-failed';
+            // 其它可识别失败原因（例如隔离假模型路由在本宿主不可用）也要带上机器可读 code，
+            // 否则客户端只能凭错误文本猜。
+            else if (typeof error?.code === 'string' && error.code) res.code = error.code;
           } finally {
             if (analysisAborts.get(requestKey) === controller) analysisAborts.delete(requestKey);
           }
@@ -3863,49 +4740,362 @@ export async function apply(ctx, config) {
           return json(reply, res.ok ? 200 : 409);
         },
       }));
+      // ---------------- 首辅消息投递：可靠回执 ----------------
+      // 实测缺陷：宿主 `followup` 只做「入队 + 唤醒 driver」，模型侧失败不回传到调用方，
+      // 于是消息根本没进会话时 `/role/message` 仍返回 ok:true，`role/stream` 永远空 ——
+      // 用户看到「已投递」，实际上什么也没发生。旧代码另外把 `h.agent.session.length` 当事件数，
+      // 而宿主 session 不是数组，该值恒为 null，让「到底进没进会话」变得不可判断。
+      //
+      // 状态机（对外只用这些值，未核对的一律不得说成成功）：
+      //   submitted       已提交给宿主（入队/唤醒），尚未核对进入会话
+      //   accepted        会话事件里已出现该 msgId（证明消息真的落库）
+      //   dispatched      已出现该消息之后的事件（首辅开始处理）
+      //   replied         该消息之后出现 assistant 消息
+      //   failed          投递本身失败（含门禁拒绝），带 code 与原因
+      //   cancelled       会话/请求已被取消或退休
+      //   stale-session   属于已退休/被替换的会话：迟到回复不得进入当前议事窗口
+      //   timeout-unknown 超过核对窗口仍未核对到：明确「未知」，不自动重发
+      const ROLE_DELIVERY_CONFIRM_MS = 1200;    // 单次投递后的核对窗口
+      const ROLE_DELIVERY_TIMEOUT_MS = 60000;   // 未核对状态的判定上限
+      const ROLE_DELIVERY_MAX = 200;
+      /** @type {Map<string, any>} */
+      const roleDeliveries = new Map();
+
+      // 会话对象形状：如实报出来，不再用 `session.length ?? null` 造一个无信息量的 null。
+      // 每一步独立 try/catch，遇到 getter 抛错就记成不可读，不深挖宿主内部结构。
+      const sessionShapeOf = (agent) => {
+        const out = {
+          kind: 'missing', lengthKnown: false, length: null,
+          eventsLength: null, hasAppend: false, keys: [],
+        };
+        let s = null;
+        try { s = agent?.session ?? null; } catch { return { ...out, kind: 'unreadable' }; }
+        if (!s) return out;
+        try { out.kind = typeof s; } catch {}
+        try { out.hasAppend = typeof s.append === 'function'; } catch {}
+        try { if (typeof s.length === 'number') { out.lengthKnown = true; out.length = s.length; } } catch {}
+        try { if (Array.isArray(s.events)) out.eventsLength = s.events.length; } catch {}
+        try { if (typeof s === 'object') out.keys = Object.keys(s).slice(0, 12); } catch {}
+        return out;
+      };
+
+      // 在会话原始事件里找注入消息。两级判据：
+      //   ① 宿主保留了注入 id（msgId 出现在 data / data.message / messages 里）；
+      //   ② 宿主重排/重分配 id 时，退回到「同一时间窗口内、文本完全一致的一条 user/message」。
+      // 只用于内部核对，不写日志、不进回执正文。
+      const messageTextOf = (d) => {
+        const blocks = Array.isArray(d?.content) ? d.content
+          : Array.isArray(d?.message?.content) ? d.message.content : null;
+        if (!blocks) return null;
+        const parts = blocks.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text);
+        return parts.length ? parts.join('\n') : null;
+      };
+      const eventHasMsg = (e, msgId, text, sinceMs) => {
+        const d = e?.data ?? e;
+        if (!d || typeof d !== 'object') return false;
+        if (msgId) {
+          if (d.id === msgId) return true;
+          if (d.message && d.message.id === msgId) return true;
+          if (d.item && d.item.id === msgId) return true;
+          if (Array.isArray(d.messages) && d.messages.some((m) => m && m.id === msgId)) return true;
+        }
+        if (String(e?.type ?? '') !== 'user/message' || typeof text !== 'string' || !text) return false;
+        const t = Number.isFinite(e?.time) ? e.time : null;
+        if (t !== null && Number.isFinite(sinceMs) && t < sinceMs - 1000) return false;
+        return messageTextOf(d) === text;
+      };
+
+      // 投递后核对：只有会话事件里真的出现该 msgId 才算 accepted，绝不由返回值推断。
+      // 返回 { state, idx }：idx 是该消息在事件数组里的位置，作为后续「只看它之后发生了
+      // 什么」的因果锚点。用序号而不是时间窗口，是因为时间法在两种情况下会出错：
+      //   ① 事件没有 time 字段（历史事件、某些宿主版本）→ 无法判断先后；
+      //   ② 上一轮的 turn/end 可能落在投递前 1 秒内 → 被误当成本轮结论。
+      const deliveryStateFromEvents = (events, entry) => {
+        const msgId = entry?.msgId;
+        const text = entry?.text;
+        const sinceMs = entry?.at;
+        if (!Array.isArray(events)) return { state: 'submitted', idx: -1 };
+        let idx = -1;
+        for (let i = 0; i < events.length; i += 1) {
+          if (eventHasMsg(events[i], msgId, text, sinceMs)) { idx = i; break; }
+        }
+        if (idx < 0) return { state: 'submitted', idx: -1 };
+        for (let i = idx + 1; i < events.length; i += 1) {
+          if (String(events[i]?.type ?? '') === 'assistant/message') return { state: 'replied', idx };
+        }
+        return { state: events.length > idx + 1 ? 'dispatched' : 'accepted', idx };
+      };
+
+      /**
+       * 取「该消息之后」最后一次轮次结论。
+       *
+       * 有因果锚点（fromIdx >= 0）时：只扫描 fromIdx 之后的事件，与时间戳无关。
+       * 这正是 B2 要修的跨轮次污染 —— 上一轮的 turn/end 在锚点之前，永远看不到。
+       *
+       * 无锚点（fromIdx < 0，消息还没落盘）时：退回按时间判断，但**必须要求事件带时间**。
+       * 没有时间戳的事件无法证明它发生在我们投递之后，一律跳过，不能纳入判断。
+       */
+      const turnEndAfter = (events, fromIdx, sinceMs) => {
+        if (!Array.isArray(events)) return null;
+        let found = null;
+        for (let i = 0; i < events.length; i += 1) {
+          const e = events[i];
+          if (String(e?.type ?? '') !== 'turn/end') continue;
+          if (fromIdx >= 0) {
+            if (i <= fromIdx) continue;
+          } else {
+            const t = Number.isFinite(e?.time) ? e.time : null;
+            if (t === null) continue;                       // 无时间戳：证不了先后，跳过
+            if (t < sinceMs) continue;                      // 早于本次投递：跳过
+          }
+          const reason = e?.data?.reason ?? e?.reason ?? null;
+          if (reason && typeof reason === 'object') found = reason;
+        }
+        return found;
+      };
+
+      // 把宿主轮次结论翻译成回执状态。消息是否已落盘（fromIdx >= 0）会影响措辞，
+      // 但结论都是 failed / cancelled —— 绝不因为「消息进去了」就当成执行成功。
+      const applyTurnOutcome = (entry, reason, fromIdx) => {
+        if (!reason) return;
+        const landed = fromIdx >= 0;
+        const where = landed ? '消息已进入会话，但' : '消息未能写入会话，且';
+        if (reason.kind === 'error') {
+          const raw = reason.error && typeof reason.error === 'object' ? reason.error : null;
+          const code = raw && typeof raw.code === 'string' && raw.code ? raw.code : 'model-error';
+          const message = raw && typeof raw.message === 'string' && raw.message
+            ? raw.message : (typeof reason.error === 'string' ? reason.error : '首辅轮次失败');
+          entry.state = 'failed';
+          entry.code = 'round-failed:' + code.slice(0, 60);
+          entry.error = where + '首辅处理失败：' + message.slice(0, 300);
+        } else if (reason.kind === 'aborted') {
+          entry.state = 'cancelled';
+          entry.code = 'round-aborted';
+          entry.error = where + '首辅处理被中止';
+        }
+      };
+
+      const publicDelivery = (entry) => ({
+        clientMessageId: entry.clientMessageId,
+        msgId: entry.msgId,
+        sessionId: entry.sessionId,
+        state: entry.state,
+        // delivered 只认核对结果：submitted 不算送达。
+        delivered: entry.state === 'accepted' || entry.state === 'dispatched' || entry.state === 'replied',
+        code: entry.code ?? null,
+        error: entry.error ?? null,
+        at: entry.at,
+        confirmedAt: entry.confirmedAt ?? null,
+        lastCheckedAt: entry.lastCheckedAt ?? null,
+        eventCount: entry.eventCount ?? null,
+        attempts: entry.attempts ?? 1,
+        retryable: entry.state === 'failed' || entry.state === 'cancelled',
+        autoResent: false,
+      });
+
+      const trimDeliveries = () => {
+        while (roleDeliveries.size > ROLE_DELIVERY_MAX) {
+          const oldest = roleDeliveries.keys().next();
+          if (oldest.done) break;
+          roleDeliveries.delete(oldest.value);
+        }
+      };
+
+      // 投递后核对：只有会话事件里真的出现该 msgId 才算 accepted，绝不由返回值推断。
+      const confirmDelivery = async (entry) => {
+        if (!entry || !entry.msgId || !entry.sessionId) return entry;
+        let snap = null;
+        try { snap = await ctx.sessionQuery.readSession(entry.sessionId); }
+        catch { entry.checkError = 'readSession 失败'; return entry; }
+        const events = Array.isArray(snap?.events) ? snap.events : [];
+        entry.eventCount = events.length;
+        entry.lastCheckedAt = Date.now();
+        const { state: derived, idx } = deliveryStateFromEvents(events, entry);
+        const rank = { submitted: 0, accepted: 1, dispatched: 2, replied: 3 };
+        const cur = rank[entry.state] ?? 0;
+        const next = rank[derived] ?? 0;
+        if (next > cur) {
+          entry.state = derived;
+          if (derived === 'accepted' || derived === 'dispatched' || derived === 'replied') {
+            entry.confirmedAt = entry.confirmedAt ?? Date.now();
+          }
+        }
+        // 轮次结论：只要还没到 replied，就要看宿主自己的判定。
+        // 原来是 `entry.state === 'submitted'` 才查 —— 于是「消息已落盘、宿主随后写
+        // turn/end(error)」会停在 dispatched，错误原因完全看不到。现在 accepted /
+        // dispatched 也会把 error/aborted 翻译成 failed / cancelled。
+        if (entry.state !== 'replied' && entry.state !== 'failed' && entry.state !== 'cancelled') {
+          const reason = turnEndAfter(events, idx, entry.at);
+          if (reason) {
+            // 消息没落盘（idx < 0）时没有因果锚点，只能靠时间推移推断。
+            // 但同一会话里若还能找到别的投递的 msgId，这条 turn/end 究竟属于谁就无从判断 ——
+            // 此时宁可不采用，也不能把别人的失败挂到这条头上。
+            // 判据用「事件里能否找到别人的 msgId」而不是「别人当前状态」：
+            // 后者取决于查询顺序，先查的那条已经翻成 failed，后来者就找不到同伴了。
+            const ambiguous = idx < 0 && [...roleDeliveries.values()].some(
+              (other) => other !== entry && other.sessionId === entry.sessionId && other.msgId
+                && events.some((ev) => eventHasMsg(ev, other.msgId, other.text, other.at)),
+            );
+            if (!ambiguous) applyTurnOutcome(entry, reason, idx);
+          }
+        }
+        return entry;
+      };
+
+      // 有界核对：投递后最多等一个窗口（默认 1.2s），期间只读会话事件；
+      // 等不到就如实返回 submitted，交给前端按需再查一次，不做后台轮询风暴。
+      const confirmWithin = async (entry, budgetMs) => {
+        const deadline = Date.now() + budgetMs;
+        for (;;) {
+          await confirmDelivery(entry);
+          if (entry.state !== 'submitted' || Date.now() >= deadline) return entry;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+      };
+
+      const recordDelivery = (clientMessageId, r) => {
+        if (typeof clientMessageId !== 'string' || !clientMessageId) return null;
+        const prev = roleDeliveries.get(clientMessageId) ?? null;
+        const entry = {
+          clientMessageId,
+          msgId: typeof r?.msgId === 'string' ? r.msgId : (prev?.msgId ?? null),
+          sessionId: typeof r?.sessionId === 'string' && r.sessionId ? r.sessionId : (state.chief?.sessionId ?? null),
+          state: r?.ok === true ? 'submitted' : 'failed',
+          text: typeof r?.text === 'string' ? r.text : null,
+          code: r?.ok === true ? null : (r?.code ?? 'deliver-failed'),
+          error: r?.ok === true ? null : (r?.error ?? null),
+          at: Date.now(),
+          confirmedAt: null,
+          lastCheckedAt: null,
+          eventCount: null,
+          attempts: (prev?.attempts ?? 0) + 1,
+        };
+        roleDeliveries.set(clientMessageId, entry);
+        trimDeliveries();
+        return entry;
+      };
+
+      // 投递本体：wangchao_chief_append 与 /role/message 共用，守卫路径完全一致，不另开后门。
+      const injectChiefMessage = (text) => {
+        const content = String(text ?? '').slice(0, 2000);
+        if (!content.trim()) return { ok: false, code: 'empty-text', error: 'text 不能为空' };
+        const h = chiefHandle;
+        if (!h || !h.agent) return { ok: false, code: 'no-handle', error: '首辅会话未召见' };
+        if (!chiefReadonlyOk) return { ok: false, code: 'guard-unverified', error: '只读守卫未确认，拒绝追加消息' };
+        const msg = { id: newMsgId(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: content }] };
+        assertValidInjectMessage(msg);
+        let via = null;
+        // followup 会唤醒 driver 进入一轮模型请求；纯入队不会。
+        if (typeof h.agent.followup === 'function') { h.agent.followup(msg); via = 'followup'; }
+        else if (h.agent.inbox && typeof h.agent.inbox.append === 'function') {
+          h.agent.inbox.append(assertValidInjectTarget('next-turn'), msg); via = 'inbox';
+        } else if (h.agent.session && typeof h.agent.session.append === 'function') {
+          h.agent.session.append(msg); via = 'session.append';
+        } else {
+          return { ok: false, code: 'no-inject-path', error: '宿主 agent 没有可用的消息注入入口（followup / inbox / session.append 均不可用）' };
+        }
+        return { ok: true, msgId: msg.id, via, content, text: content };
+      };
+
       const computeRoleMessage = async (roleId, text) => {
         if (roleId !== 'chief') {
           return { ok: false, code: 'role-not-enabled', error: `角色 ${String(roleId)} 一期未启用（当前仅 chief 可对话）` };
         }
         if (cfg.observeOnly === true || stateLoadIssue) return { ok: false, code: 'unavailable', error: '观察模式或状态不可用，拒绝发送' };
         if (!state.chief?.sessionId || chiefBlockOf(state.chief.sessionId)) return { ok: false, code: 'chief-blocked', error: '首辅会话不可用或已被阻断' };
-        const content = String(text ?? '').slice(0, 2000);
-        if (!content.trim()) return { ok: false, code: 'empty-text', error: 'text 不能为空' };
-        // 与 wangchao_chief_append 完全相同的守卫路径，不另开后门。
-        const h = chiefHandle;
-        if (!h || !h.agent) return { ok: false, code: 'no-handle', error: '首辅会话未召见' };
-        if (!chiefReadonlyOk) return { ok: false, code: 'guard-unverified', error: '只读守卫未确认，拒绝追加消息' };
         if (state.chief && rulesTightenedSince(state.chief.rulesSnapshot, state.chief.rulesEpoch)) {
           return { ok: false, code: 'rules-tightened', error: '采集规则已收紧，旧会话不能继续发送；请新建首辅会话' };
         }
-        try {
-          const msg = { id: newMsgId(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: content }] };
-          assertValidInjectMessage(msg);
-          // followup 会唤醒 driver 进入一轮模型请求；纯 inbox 入队不会。
-          if (typeof h.agent.followup === 'function') h.agent.followup(msg);
-          else if (h.agent.inbox && typeof h.agent.inbox.append === 'function') h.agent.inbox.append(assertValidInjectTarget('next-turn'), msg);
-          else h.agent.session.append(msg);
-          return { ok: true, roleId, sessionId: state.chief?.sessionId ?? null, msgId: msg.id, length: h.agent.session.length ?? null };
-        } catch (e) {
-          return { ok: false, error: String(e?.message ?? e).slice(0, 200) };
+        // 没有可用模型路由时，投递必然被 driver 丢掉：必须在提交前明确拒绝，
+        // 而不是让它排队后静默消失（隔离测试路由显式配置了 fake 路由，不属于「未知」）。
+        const model = describeChiefModel();
+        if (model.modelUnknown === true) {
+          return {
+            ok: false, code: 'model-unavailable', retryable: false, model,
+            error: '首辅当前没有可用模型路由（provider/model 未知），消息未投递：请在宿主里给首辅会话选择模型或配置首辅模型后重试',
+          };
         }
+        let injected;
+        let shape;
+        try {
+          shape = sessionShapeOf(chiefHandle?.agent);
+          injected = injectChiefMessage(text);
+        } catch (e) {
+          return { ok: false, code: 'inject-failed', error: '注入失败：' + String(e?.message ?? e).slice(0, 200) };
+        }
+        if (!injected.ok) return injected;
+        return {
+          ok: true,
+          roleId,
+          sessionId: state.chief?.sessionId ?? null,
+          msgId: injected.msgId,
+          via: injected.via,
+          // 带一份投递原文用于「宿主重排 id 时的文本比对」；只留在内存回执里，不落盘。
+          text: injected.text,
+          // 核算状态由路由层用会话事件核对后给出（publicDelivery），这里不预判是否送达。
+          length: shape.lengthKnown ? shape.length : null,
+          sessionShape: shape,
+          model,
+        };
       };
-      const deliverRoleMessage = (roleId, text, clientMessageId) => deliverOnce(roleMsgDedupe, {
-        clientMessageId, text, roleId, now: Date.now(), compute: () => computeRoleMessage(roleId, text),
-      });
-      // POST /role/message { roleId, text, clientMessageId } —— 独立窗口简化对话的投递口。
+      // POST /role/message { roleId, text, clientMessageId }；根据同一 ID 返回既有回执，不再次注入。
       disposers.push(fetchSvc.register({
         path: '/api/dsh-wangchao/role/message',
         methods: ['POST'],
         requestBody: 'buffered',
         fetch: async (request) => {
-          let body = {};
-          try { body = await request.json(); } catch { return json({ ok: false, error: '请求体不是有效 JSON' }, 400); }
-          if (!body || typeof body !== 'object') return json({ ok: false, error: '缺少请求对象' }, 400);
-          const roleId = String(body.roleId ?? '');
-          if (!roleId) return json({ ok: false, code: 'missing-role', error: '缺少 roleId' }, 400);
-          const r = await deliverRoleMessage(roleId, body.text, body.clientMessageId);
-          return json(r, r.ok ? 200 : (/not-enabled|empty-text|missing/.test(r.code ?? '') ? 400 : 409));
+          let body;
+          try { body = await request.json(); } catch { return json({ ok: false, state: 'failed', error: '请求体不是有效 JSON' }, 400); }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ ok: false, state: 'failed', error: '缺少请求对象' }, 400);
+          const { roleId, text, clientMessageId } = body;
+          const result = await deliverOnce(roleMsgDedupe, {
+            clientMessageId, text, roleId, now: Date.now(), compute: async () => {
+              const r = await computeRoleMessage(roleId, text);
+              const entry = recordDelivery(clientMessageId, r);
+              return { ...r, ...publicDelivery(entry) };
+            },
+          });
+          if (result.ok) {
+            const entry = roleDeliveries.get(clientMessageId);
+            if (entry?.sessionId !== state.chief?.sessionId) {
+              return json({ ok: false, state: 'cancelled', code: 'stale-session', error: '原议事会话已结束', clientMessageId }, 409);
+            }
+            await confirmWithin(entry, ROLE_DELIVERY_CONFIRM_MS);
+            if (entry.state !== 'submitted' && state.chief?.sessionId !== entry.sessionId) {
+              return json({ ok: false, state: 'cancelled', code: 'stale-session', error: '核对期间议事会话已替换', clientMessageId }, 409);
+            }
+            return json({ ...result, ...publicDelivery(entry) }, 202);
+          }
+          const status = result.code === 'model-unavailable' ? 503
+            : /not-enabled|empty-text|invalid-message/.test(result.code ?? '') ? 400 : 409;
+          return json({ state: 'failed', ...result }, status);
+        },
+      }));
+      disposers.push(fetchSvc.register({
+        path: '/api/dsh-wangchao/role/message/status',
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const id = new URL(request.url, 'http://localhost').searchParams.get('clientMessageId');
+          const entry = roleDeliveries.get(id);
+          if (!entry) return json({ ok: false, state: 'timeout-unknown', code: 'unknown-message', error: '没有可核实的回执，请勿自动重发' }, 404);
+          if (entry.sessionId !== (state.chief?.sessionId ?? null)) {
+            return json({ ok: false, state: 'cancelled', code: 'stale-session', error: '原议事会话已结束', clientMessageId: id }, 409);
+          }
+          const sid = entry.sessionId;
+          if (entry.state !== 'failed') {
+            if (chiefBlockOf(sid) || !chiefReadonlyOk || agentsGet(sid) !== chiefAgent) {
+              return json({ ok: false, state: 'cancelled', code: 'chief-blocked', error: '议事会话已不可用', clientMessageId: id }, 409);
+            }
+            await confirmDelivery(entry);
+            if (state.chief?.sessionId !== sid || chiefBlockOf(sid) || !chiefReadonlyOk || agentsGet(sid) !== chiefAgent) {
+              return json({ ok: false, state: 'cancelled', code: 'stale-session', error: '核对期间议事会话状态变化', clientMessageId: id }, 409);
+            }
+            if (entry.state !== 'replied' && Date.now() - entry.at >= ROLE_DELIVERY_TIMEOUT_MS) {
+              return json({ ok: true, ...publicDelivery(entry), state: 'timeout-unknown', error: '尚无可确认的最终结果，请核对后再决定是否重试' });
+            }
+          }
+          return json({ ok: true, ...publicDelivery(entry) });
         },
       }));
       // GET /role/stream —— 首辅会话的只读消息流水（不进采集范围，仅显式绑定当前 chief）。
@@ -4108,7 +5298,7 @@ export async function apply(ctx, config) {
   // 第一阶段首辅只开放 Leader 只读工具：这些工具自身按采集范围判权，
   // 不会因为文件读取或网页访问绕开会话排除范围。通用文件读取与网页工具
   // 等真实对话接通、确有需求时再单独设计可读范围。
-  // R5：删掉陈旧的 'wangchao_sessions' —— 该工具从未注册（只有 /api/dsh-wangchao/sessions
+  // 删掉陈旧的 'wangchao_sessions' —— 该工具从未注册（只有 /api/dsh-wangchao/sessions
   // 路由与 wangchao_status 的 sessions 字段），留在白名单里只会让 missingAllow 长期非空，
   // 把「采集部署里少一个工具」和「首辅读不到会话列表」混为一谈。
   const CHIEF_READONLY_ALLOW = new Set([
@@ -4193,7 +5383,7 @@ export async function apply(ctx, config) {
       if (rulesTightenedSince(c.rulesSnapshot, c.rulesEpoch)) {
         return { code: 'rules-tightened', reason: '采集规则在本次对话期间收紧，该首辅会话不能再继续；请重新召见。' };
       }
-      // fail-closed（R2 新增）：open=true 本身不等于「本进程已装好只读守卫」。
+      // fail-closed：open=true 本身不等于「本进程已装好只读守卫」。
       // 重启后、或被其他入口恢复的会话，本进程 chiefAgent 为空 / 守卫未验证时，
       // 若放行就是「一轮没有守卫的对话」。因此未知或未验证一律拒绝，不让 open=true 短路。
       // 只读守卫要求本进程持活 agent 才算可用（句柄路径已收敛为 agents.create/resume）。
@@ -4203,7 +5393,7 @@ export async function apply(ctx, config) {
           reason: '本进程尚未重新召见并验证只读守卫，已拒绝发送；请重新召见后再继续。',
         };
       }
-      // R5 加固（审查 A 发现）：open=true 且 chiefAgent/守卫就绪也不够——必须确认
+      // 加固（审查 A 发现）：open=true 且 chiefAgent/守卫就绪也不够——必须确认
       // agents 注册表里这个 sid 的 live agent 仍是本插件装了守卫的那一个。
       // 若旧 agent 被外部 dispose/替换、注册表里换成另一个未装守卫的 live agent，
       // 放行等于让无守卫的会话继续；可达性未验证，但校验成本为零，按 fail-closed 处理。
@@ -4224,7 +5414,7 @@ export async function apply(ctx, config) {
     if (knownEntry && knownEntry.orphaned === true) {
       return { code: 'orphaned-chief', reason: '该首辅会话登记不完整（孤儿记录），无法确认权限，已拒绝发送。' };
     }
-    // R3 修复（实测漏洞）：已登记、但不是当前首辅的历史会话（正常关闭后被新首辅取代）
+    // 修复（实测漏洞）：已登记、但不是当前首辅的历史会话（正常关闭后被新首辅取代）
     // 原先会落到「普通会话不干预」被放行。实测该会话由 DSH 原生恢复后**没有只读守卫**
     // （守卫只装在本进程的 chiefAgent 上），放行等于让卸任首辅绕过只读限制继续对话；
     // 且它的历史可能形成于更宽的采集规则下。因此登记过的历史首辅一律拒绝。
@@ -4242,7 +5432,7 @@ export async function apply(ctx, config) {
    *
    * 为什么需要它：客户端的 composer block 原先只按「当前 chief」计算，于是退休旧首辅、
    * 换代后的旧会话、孤儿登记打开时，输入框没有任何提示，但宿主 pre-step 照样拒绝
-   * （R2 u15：模型调用 7→7、消息未进会话）。这里给客户端一个「id → 原因」映射即可。
+   * （实测：模型调用 7→7、消息未进会话）。这里给客户端一个「id → 原因」映射即可。
    *
    * 身份边界（硬性）：
    * - 只认 state.chief.sessionId 与 state.chiefs[].sessionId 里**已登记**的 id，
@@ -4276,7 +5466,7 @@ export async function apply(ctx, config) {
   };
   /**
    * 首辅会话归组：召见/创建/恢复成功后把它挂到 cwd 对应的 workspace 下，
-   * 否则侧栏（按 workspace 分组的会话树）里找不到这个会话（R2 u11/u12）。
+   * 否则侧栏（按 workspace 分组的会话树）里找不到这个会话。
    *
    * 失败不阻塞召见，但必须留痕（state.chief.workspaceAttach），不能静默：
    * 未归组的会话仍然可用面板/「打开首辅会话」按钮导航过去，只是不在侧栏分组里。
@@ -4308,7 +5498,7 @@ export async function apply(ctx, config) {
       return { ...out, error: '归组失败：' + String(e?.message ?? e).slice(0, 240) };
     }
   };
-  // 句柄所有权（R4）：plugin = 本插件 create/resume 得来，可 dispose；
+  // 句柄所有权：plugin = 本插件 create/resume 得来，可 dispose；
   // host = 宿主持有的 live agent（用户在界面里打开过该会话后由宿主 resume），插件**不能** dispose 它。
   const setChiefRuntime = (agent, dispose, conv, ownership) => {
     chiefAgent = agent ?? null;
@@ -4535,7 +5725,7 @@ export async function apply(ctx, config) {
       // 归组结果（召见/恢复时写入）：ok=false 说明侧栏按 workspace 分组里看不到该会话，
       // 面板据此显示原因并提供「打开首辅会话」入口。
       workspaceAttach: c.workspaceAttach ?? null,
-      // R5：模型来源（主分支也要带——no-chief 分支已带，否则面板永远读不到）。
+      // 模型来源（主分支也要带——no-chief 分支已带，否则面板永远读不到）。
       ...describeChiefModel(),
     };
   };
@@ -4753,7 +5943,7 @@ export async function apply(ctx, config) {
       state.chief.rulesSnapshot = rulesSnapshotOf();
       state.chief.rulesEpoch = state.rulesEpoch ?? 0;
       // 归组：把新会话挂到 cwd 对应的 workspace，否则侧栏按工作区分组里根本找不到它
-      //（R2 u11/u12）。失败不阻塞召见，但结果如实记进状态，面板会显示原因。
+      // 失败不阻塞召见，但结果如实记进状态，面板会显示原因。
       state.chief.workspaceAttach = await attachChiefToWorkspace(id, cwd);
       if (att.conversationEnabled === true) {
         setChiefRuntime(agent, createdHandle ? createdHandle.dispose : null, true);
@@ -4802,7 +5992,7 @@ export async function apply(ctx, config) {
   };
   // 恢复两次、每次都立即释放：第二次不报「已被占用」即证明句柄已释放。
   // 恢复出来的 agent 与创建时不是同一个对象，必须重新安装守卫并验证。
-  // R4 修正：原先用 agentLoop.resume（返回 Agent，没有 dispose）→ 探针自己就泄漏一个
+  // 修正：原先用 agentLoop.resume（返回 Agent，没有 dispose）→ 探针自己就泄漏一个
   // 写句柄并留在 agents 注册表里，后续 summon 再 resume 必然撞 already-owned。
   // 现在只走 agents.resume 的可释放 handle；若该会话已被宿主/其它入口持有则复用并如实标注。
   const chiefResumeProbe = async () => {
@@ -4814,7 +6004,7 @@ export async function apply(ctx, config) {
     const svc = agentsResume();
     if (!svc) return { ok: false, error: 'agents 服务不可用：无法获取可释放句柄，已拒绝恢复探测' };
     // 探针运行前的真实运行时状态：复用了已有 agent（宿主或本插件自己 create 的）时不能清掉，
-    // 否则等于把「未被 dispose 的写句柄」从登记里抹掉 —— R3 版探针就是在这里泄漏句柄的。
+    // 否则等于把「未被 dispose 的写句柄」从登记里抹掉 —— 上一版探针就是在这里泄漏句柄的。
     const prevHandle = chiefHandle;
     const prevAgent = chiefAgent;
     const prevRoOk = chiefReadonlyOk;
@@ -4826,7 +6016,7 @@ export async function apply(ctx, config) {
       try {
         const live = agentsGet(c.sessionId);
         if (live) {
-          // R5：探针同样不能接管正在运行的 agent（装守卫会打断它正在进行的工具调用）。
+          // 探针同样不能接管正在运行的 agent（装守卫会打断它正在进行的工具调用）。
           if (live.status === 'running') {
             rounds.push({
               round: i + 1, ok: false, reusedLive: true, busy: true,
@@ -4932,7 +6122,7 @@ export async function apply(ctx, config) {
   };
 
   /**
-   * 复用宿主已持有的 live agent（R4 句柄修复的核心）。
+   * 复用宿主已持有的 live agent（句柄修复的核心）。
    *
    * 根因（实测证据见 REPORT.md）：`release` 只能 dispose **本插件** create/resume 得到的那个
    * AgentHandle。用户在界面里打开过该会话后，宿主（session controller / 界面侧）会自己
@@ -4949,7 +6139,7 @@ export async function apply(ctx, config) {
    *   cfg.chiefProvider/chiefModel —— 结果里如实标出实际来源，不假装是插件配置在跑。
    */
   const chiefReuseHostAgent = async (agent, opts = {}) => {
-    // R5：接管前先 fail-closed —— chiefAttach 里的 brief 注入是 await，期间若宿主界面
+    // 接管前先 fail-closed —— chiefAttach 里的 brief 注入是 await，期间若宿主界面
     // 抢先发送，pre-step 必须按「未就绪」拒绝，而不是沿用上一次的 open=true 放行。
     if (state.chief) state.chief.open = false;
     setChiefRuntime(agent, null, false, 'host');
@@ -5095,11 +6285,11 @@ export async function apply(ctx, config) {
       };
     }
     if (state.chief && state.chief.sessionId) {
-      // R4 修复：先查宿主 agents 注册表。界面打开过该会话后宿主会自己 resume 一个写句柄，
+      // 修复：先查宿主 agents 注册表。界面打开过该会话后宿主会自己 resume 一个写句柄，
       // 此时再 agents.resume 必然撞 SessionAlreadyOwnedError；直接复用宿主那个 agent 并重装守卫。
       const liveHost = agentsGet(state.chief.sessionId);
       if (liveHost) {
-        // R5：宿主 agent 正在跑一个轮次时不能接管：装只读守卫会让它后续工具调用被拒，
+        // 宿主 agent 正在跑一个轮次时不能接管：装只读守卫会让它后续工具调用被拒，
         // 等于破坏用户正在进行的任务；cancel 又是中断。两者都不能证明安全，所以拒绝并明确提示。
         if (liveHost.status === 'running') {
           return {
@@ -5123,7 +6313,7 @@ export async function apply(ctx, config) {
         };
       }
       try {
-        // R5：恢复期间先 fail-closed：resume/装配/简报注入都是 await，期间若宿主界面抢先
+        // 恢复期间先 fail-closed：resume/装配/简报注入都是 await，期间若宿主界面抢先
         // 发送，pre-step 必须拒绝；恢复成功后再打开。
         state.chief.open = false;
         // 恢复时也要带上 provider/model：否则模型装配缺少 {{model}}，turn 会直接失败
@@ -5180,7 +6370,7 @@ export async function apply(ctx, config) {
     return await chiefCreate();
   };
   // 释放句柄：会话记录保留，下次召见可恢复。
-  // 真实性要求（R4）：不能只用「把 open 改成 false / 清掉插件登记」来假装释放。
+  // 真实性要求：不能只用「把 open 改成 false / 清掉插件登记」来假装释放。
   // 判定依次是：本插件有没有可 dispose 的句柄 → dispose 是否成功 → 宿主注册表里是否仍有 live agent。
   //   - 宿主持有的 agent（界面打开过该会话后宿主自己 resume 的）：插件无权 dispose，
   //     如实报 released:false + ownership:'host'，下次召见复用宿主 agent（不再 resume 撞锁）；
@@ -5551,6 +6741,9 @@ export async function apply(ctx, config) {
       digest: cache && typeof cache.digest === 'string' ? cache.digest : null,
       digestSource: cache && typeof cache.source === 'string' ? cache.source : null,
       digestModel: cache && typeof cache.model === 'string' ? cache.model : null,
+      // 非模型来源必须能被 UI 直接识别：deterministic 只是本地统计序列化，
+      // 不能让人误读成「模型写的今日奏折」。
+      digestFallback: cache ? cache.fallback === true : false,
     };
   };
 
@@ -6194,7 +7387,7 @@ export async function apply(ctx, config) {
           parentCwd,
           censorateFrozen: state.censorateFreeze?.frozen === true,
         });
-      // P4-03：翰林院奏折缓存判定（不生成、不调模型），仅按当前实时授权会话子集计算；
+      // 翰林院奏折缓存判定（不生成、不调模型），仅按当前实时授权会话子集计算；
       // 权限索引不可用时 fail-closed 返回 unavailable，不退回全量 state.summaryRuns。
       const now = Date.now();
       let liveIndex = null;
@@ -6876,7 +8069,7 @@ export async function apply(ctx, config) {
     return out;
   };
 
-  // ---------------- 首辅交接（R8 连续阶段） ----------------
+  // ---------------- 首辅交接（连续阶段） ----------------
   // 只在当前首辅调用时构建/读取；构建与读取都按当前规则复核每个来源，规则在期间变化 → fail closed。
   // 不在关闭/退休时自动生成：避免把旧授权下的背景写入磁盘。旧首辅未生成时，新首辅得到明确的 no-handoff。
   handoffTools = createChiefHandoff({
@@ -7644,7 +8837,7 @@ export async function apply(ctx, config) {
   state.orphanChiefsRecovered = await recoverOrphanChiefs();
 
   // 启动轮小批量追平：实测 200 个会话耗时 197 秒，降到每批 20 个（约 20 秒）。
-  // 保持同步等待，确保启动完成时的采集状态是一致的；R5：startupReport 裁剪，不落盘未授权会话 id。
+  // 保持同步等待，确保启动完成时的采集状态是一致的；startupReport 裁剪，不落盘未授权会话 id。
   try {
     state.startupReport = trimPollReport(await poll('startup', { limit: 20 }));
   } catch (e) {

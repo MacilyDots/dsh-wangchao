@@ -1,5 +1,54 @@
 # 变更记录
 
+## 0.5.1 — 2026-12-09
+
+### 新增
+
+- **翰林院与独立记忆**：分层记忆、检索索引、上下文编译、待整理队列、研究恢复包及引用血缘。
+- **项目研究工作区**：灵感收件箱、项目阶段、生命周期事件、事实主张与争议记录。
+- **首辅任期与交接**：任期记录、权限版本绑定、交接包核验和历任查询。
+- **御书房治理界面**：宪章、统一奏折收件箱、国库只读使用量观察、都察院异常与安全状态。
+
+### 修复
+
+- **启动前失败收尾**：调用执行单元之前失败时标记为 `failed / not-started` 并清理本次登记；启动已尝试或证据不完整时保持 `unknown`。
+- **输出截断收尾**：执行因 `max-tokens` 结束时仍记为失败。子会话身份一致、工具审计通过且释放完成后，收尾清除本次执行登记。摘要在产生可用正文前达到上限时，记录 `output-truncated-before-text` 和可能计费状态，不写摘要。
+
+### 验证
+
+- 定向回归覆盖启动前拒绝与异常、启动后异常、`max-tokens` 的审计通过与缺失分支，以及摘要截断。
+- 发布包入口可加载，包版本为 `0.5.1`，清单内文件全部存在。
+
+## 0.5.0-alpha.5.2 — 2026-11-27
+
+> 本版只修宿主可靠性与发布前审计，不发布、不改 dist-tag、不建 Release。
+
+### 修复
+
+- **翰林院摘要不再依赖宿主 fake provider adapter**：隔离 fake 路由改为把 runner 置空，走 `generateHanlinDigest` 内置的确定性统计摘要。返回与审计明确标记 `source=deterministic`、`model=null`、`fallback=true`，报告条与奏折抽屉同时显示该来源；真实模型路由（预算与身份门禁）保持原样。真实宿主上原先对 `llm.prepareCall({provider:'fake'})` 报「no adapter registered」并返回 502，本版不再出现。
+- **首辅分析的同源 fake 分支**：只在本宿主确实没有 fake adapter 时，把错误转成 `fake-adapter-missing` 的明确不可用状态与配置指引，不伪造分析正文、不放宽真实模型门禁。
+- **首辅消息可靠回执**：`/role/message` 不再用「followup 没抛错」冒充送达。投递后以会话事件核对，返回 `submitted / accepted / dispatched / replied / failed / cancelled / stale-session / timeout-unknown` 八态；新增 `GET /role/message/status?clientMessageId=` 供用户主动核对。核对同时读宿主自己的 `turn/end` 结论：模型调用失败（如无凭据、输出上限被拒）时回执明确 `failed` 并带上宿主原始原因，不再停留在「未确认」。没有可用模型路由时投递前就 `503 model-unavailable`。同一 `clientMessageId` 幂等复用，不自动重发。`fresh` / 退休后旧会话的消息回执返回 `stale-session`，迟到回复不进入新议事窗口。前端只在核对到进入会话时显示「已送达」并清空输入框；未确认保留原文，失败给出具体原因，重复发送前先核对上一条回执。
+- **`fresh` / `summon` 回执基线修正**：会话 id 实际在 `chief.sessionId`，旧代码读顶层 `sessionId` 恒为 undefined，导致 `summonedAtSeq` 与 `newSessionId` 从不返回，前端无法正确切换议事窗口基线。
+- **会话形状诊断**：不再把 `h.agent.session.length ?? null` 当成事件数；改为如实返回 `sessionShape`（kind / lengthKnown / eventsLength / hasAppend / keys），让「消息是否进入会话」可以从会话事件读取，而不是猜。
+
+### 发布前审计
+
+- 内部编号扫描从一位数字的 `F-0x` / `AP-0x` 扩展到两位及三位（含工作包子阶段后缀）/ 缺陷编号 / 整改编号 / 内部审查条目 / 轮次标记，带正例自证与串扰形态误报护栏；范围仍是 `package.json files` 白名单（公开文档与运行时源码）。公开包 53 个文件零命中。
+- 公开源码里 52 处历史内部编号已从注释中清掉，技术说明原文保留；详见交付报告 before/after 清单。
+
+### 工程收口（CONSOLIDATION-01）
+
+- **删除 plan-evidence.mjs**：零消费者，其 planEvidence 已由 `plan-tools.mjs` 的实现取代，公开提交中可核对到 `plan-tools.mjs:219` 的调用（历史原文在此处有缺字）。删前核查：静态 import 0 处、动态 import 0 处、测试引用 0 处、types.d.ts 不提；删后 node --check 127 文件 0 失败，全量 284 tests 通过。发布白名单同步移除该行。
+- **首辅回执的因果归属修正**：轮次结论原先按「投递前 1 秒回溯窗口」匹配 turn/end，导致①无时间戳的历史事件被当成本轮结论、②上一轮的失败污染本轮、③消息已落盘后宿主报错时回执停在 dispatched 看不到原因。改为以「消息在事件数组中的位置」作因果锚点：锚点之后才看 turn/end；无锚点时要求事件必须带时间戳，且同会话存在其它已落盘 msgId 时不采用（避免并发串味）。新增 6 项回归，覆盖无时间戳、上一轮污染、落盘后失败、部分回复后失败、重复/迟到事件、并发归因。
+- **测试命令修正**：node --test test/ 在 Node 24 上会把目录当模块解析并失败，正确形式是 node --test "test/**/*.test.mjs"；根级 7 个 *.test.mjs（137 断言）需单独跑。
+- 历史 ROADMAP-V040.md / ROADMAP-VISION-DRAFT.md 归档到 docs/archive/；ROADMAP.md 重写为唯一权威版本。
+
+### 验证
+
+- `node checks/all.mjs`：7/7 组、50 条断言通过。
+- 离线测试：详见交付报告中的真实统计（逐文件带超时执行）。
+- 隔离宿主验证：详见 `AP09-ALPHA52-HOST-RELIABILITY-DELIVERY.md`；未取得实证的项目标 `NOT VERIFIED`。
+
 ## 0.5.0-alpha.5.1 — 2026-11-26
 
 ### 修复

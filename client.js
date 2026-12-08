@@ -318,6 +318,8 @@ window.__ModuleLoader__.load({
         '.wc-censor-freeze{margin:8px 0;padding:8px 10px;border:1px solid var(--ldr-accent-border);border-radius:8px;background:var(--ldr-accent-bg);color:var(--ldr-accent);font-size:12px;line-height:1.55;overflow-wrap:anywhere}',
         '.wc-censor-warn{margin:6px 0;padding:6px 8px;border:1px solid var(--ldr-warn-border);border-radius:6px;background:var(--ldr-warn-bg);color:var(--ldr-warn);font-size:12px;line-height:1.5}',
         '.wc-censor-findings{display:flex;flex-direction:column;gap:6px;margin:8px 0}',
+        '.wc-censor-alerts{margin:10px 0;padding:8px;border:1px solid var(--ldr-border2);border-radius:8px;background:var(--ldr-inset)}',
+        '.wc-censor-alert-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--ldr-fg)}',
         '.wc-censor-item{padding:6px 8px;border:1px solid var(--ldr-border);border-radius:6px;background:var(--ldr-inset);font-size:12px;line-height:1.5;overflow-wrap:anywhere}',
         '.wc-censor-item.violation{border-left:3px solid var(--ldr-accent)}',
         '.wc-censor-item.unknown{border-left:3px solid var(--ldr-warn)}',
@@ -339,6 +341,20 @@ window.__ModuleLoader__.load({
         '.wc-ledger-panel{width:min(1100px,100%);max-height:90vh;overflow:auto;border:1px solid var(--ldr-border);border-radius:12px;background:var(--ldr-surface);padding:16px;box-shadow:0 16px 40px rgba(0,0,0,.28)}',
         '.wc-budget-ref-row{display:flex;gap:6px;margin-top:6px}',
         '.wc-budget-ref-input{height:24px;min-height:0;padding:2px 6px;font-size:11px}',
+        '.wc-treasury-panel{width:min(960px,100%)}',
+        '.wc-treasury-sec{margin-top:12px;padding-top:10px;border-top:1px solid var(--ldr-border)}',
+        '.wc-treasury-sec h4{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--ldr-muted);letter-spacing:.03em}',
+        '.wc-treasury-row{display:flex;justify-content:space-between;gap:12px;padding:3px 0;border-bottom:1px solid var(--ldr-soft);font-size:12px;line-height:1.5}',
+        '.wc-treasury-row span{color:var(--ldr-muted);min-width:0;overflow-wrap:anywhere}',
+        '.wc-treasury-row b{font-weight:600;font-variant-numeric:tabular-nums;text-align:right;overflow-wrap:anywhere}',
+        '.wc-mem-panel{width:min(1000px,100%)}',
+        '.wc-mem-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:8px 0}',
+        '.wc-mem-q{flex:1 1 220px;min-height:0;height:30px;padding:4px 8px;resize:none}',
+        '.wc-mem-meta{font-size:12px;color:var(--ldr-muted);margin:6px 0}',
+        '.wc-mem-list{display:flex;flex-direction:column;gap:6px;margin-top:6px}',
+        '.wc-mem-item{padding:7px 9px;border:1px solid var(--ldr-border);border-radius:7px;background:var(--ldr-inset);font-size:12px;line-height:1.55;overflow-wrap:anywhere}',
+        '.wc-mem-line{display:flex;align-items:baseline;justify-content:space-between;gap:8px}',
+        '.wc-mem-pack{margin:8px 0;padding:8px;border:1px solid var(--ldr-border2);border-radius:8px;background:var(--ldr-inset);font-size:12px;line-height:1.55}',
         '.wc-proj-workspace .ldr-card-line{overflow-wrap:anywhere}',
         '.wc-card{position:relative;border:1px solid var(--ldr-border);border-top:2px solid var(--ldr-border2);border-radius:10px;background:linear-gradient(180deg,var(--ldr-soft),transparent 36px),var(--ldr-surface);padding:10px 12px;box-shadow:0 2px 8px var(--ldr-shadow)}',
         '.wc-card::before{content:"";position:absolute;left:12px;right:12px;top:0;height:1px;background:linear-gradient(90deg,transparent,var(--ldr-border2),transparent);pointer-events:none}',
@@ -910,7 +926,7 @@ window.__ModuleLoader__.load({
       });
       const inheritedExcludes = ['excludeCwds', 'excludeSessions'].filter(function (k) {
         // 与服务端口径一致：只要基线该维度非空、保存的是空数组，就必须确认；
-        // 不因该字段此前已被面板覆盖过而跳过（F-05：覆盖后再次清空也必须能确认）。
+        // 不因该字段此前已被面板覆盖过而跳过（覆盖后再次清空也必须能确认）。
         return Array.isArray(baseRules[k]) && baseRules[k].length > 0;
       });
       const field = function (key, label, hint) {
@@ -1333,12 +1349,518 @@ window.__ModuleLoader__.load({
         return active && typeof active.id === 'string' ? active.id : null;
       } catch (e) { return null; }
     };
+    // 国库面板：只读聚合两个真实接口——王朝 treasury（账本/预算/归因）与
+    // dsh-quota-pill 的官方余额路由（余额/订阅额度）。任一不可用都显示真实状态，
+    // 不用固定示例数字占位。
+    function TreasuryPanel(props) {
+      const [state, setState] = React.useState({ loading: true, error: null, data: null, quota: null, quotaError: null });
+      const genRef = React.useRef(0);
+      const num = function (v, digits) {
+        if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+        const d = digits == null ? 4 : digits;
+        const s = v.toFixed(d);
+        // 整数位不能裁剪：旧实现对 "10" 会去掉末尾 0 变成 "1"，对 "0" 会变成空。
+        if (d === 0) return s;
+        const trimmed = s.replace(/\.?0+$/, '');
+        return (trimmed === '' || trimmed === '-') ? '0' : trimmed;
+      };
+      const usd = function (v) { return typeof v === 'number' && Number.isFinite(v) ? ('$' + num(v, 6)) : '—'; };
+      const when = function (ms) {
+        if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '未知时间';
+        return timeText(ms);
+      };
+      const load = function () {
+        const gen = ++genRef.current;
+        const getJson = function (url) {
+          return fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' })
+            .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; }); });
+        };
+        Promise.all([
+          getJson('/api/dsh-wangchao/treasury').catch(function (e) { return { ok: false, status: 0, body: null, error: String((e && e.message) || e) }; }),
+          getJson('/api/dsh-quota-pill/state').catch(function (e) { return { ok: false, status: 0, body: null, error: String((e && e.message) || e) }; }),
+        ]).then(function (rows) {
+          if (gen !== genRef.current) return;
+          const t = rows[0] || {};
+          const q = rows[1] || {};
+          const data = t.ok && t.body && t.body.ok !== false ? t.body : null;
+          setState({
+            loading: false,
+            error: data ? null : ('国库账本不可用（HTTP ' + (t.status || '网络异常') + (t.body && t.body.error ? '：' + t.body.error : '') + '）'),
+            data,
+            quota: q.ok && q.body ? q.body : null,
+            quotaError: q.ok && q.body ? null : ('官方余额路由不可用（HTTP ' + (q.status || '网络异常') + '）'),
+          });
+        });
+      };
+      React.useEffect(function () {
+        load();
+        const timer = setInterval(load, 30000);
+        return function () { genRef.current += 1; clearInterval(timer); };
+      }, []);
+      const hh = h;
+      const srcLabel = function (s) {
+        if (!s) return '未知';
+        return String(s.status || '未知') + ' · ' + String(s.trust || 'unknown') + ' · ' + when(s.observedAt)
+          + (s.note ? ' · ' + String(s.note) : '');
+      };
+      const section = function (title, children) {
+        return hh('section', { className: 'wc-treasury-sec' }, hh('h4', null, title), children);
+      };
+      const row = function (k, v) {
+        return hh('div', { className: 'wc-treasury-row' }, hh('span', null, k), hh('b', null, v));
+      };
+      const d = state.data;
+      const q = state.quota;
+      const ds = q && q.deepseek ? q.deepseek : null;
+      const oc = q && q.opencode ? q.opencode : null;
+      const sources = d && d.sources ? d.sources : null;
+      const cm = d && d.costMeter ? d.costMeter : null;
+      const today = cm && cm.today ? cm.today : null;
+      const cmStatus = cm ? cm.status : null;
+      const budget = d && d.budget ? d.budget : null;
+      const attribution = d && d.attribution ? d.attribution : null;
+      const models = d && d.attribution && Array.isArray(d.attribution.observedByModel)
+        ? d.attribution.observedByModel
+        : [];
+      return hh('div', { className: 'wc-ledger-mask', onClick: function () { if (props.onClose) props.onClose(); } },
+        hh('div', { className: 'wc-ledger-panel wc-treasury-panel', onClick: function (e) { if (e && e.stopPropagation) e.stopPropagation(); } },
+          hh('div', { className: 'ldr-h' },
+            '国库 · 费用与额度',
+            hh('div', { className: 'ldr-row' },
+              hh('button', { type: 'button', className: 'ldr-btn', onClick: load }, '刷新'),
+              hh('button', { type: 'button', className: 'ldr-toggle', onClick: function () { if (props.onClose) props.onClose(); } }, '关闭'))),
+          state.loading ? hh('div', { className: 'ldr-dim' }, '读取中…') : null,
+          state.error ? hh('div', { className: 'ldr-err', role: 'alert' }, state.error) : null,
+          section('官方余额与订阅额度',
+            hh('div', null,
+              row('DeepSeek 余额', ds && ds.status === 'ok' ? ((ds.currency === 'CNY' ? '¥' : '$') + num(ds.balance, 6)) : ('不可用（' + (ds ? ds.status : (state.quotaError || '未接入')) + '）')),
+              row('DeepSeek 今日余额差分', ds && ds.status === 'ok' ? ((ds.currency === 'CNY' ? '¥' : '$') + num(ds.today, 6)) : '—'),
+              row('OpenCode Go 周/月/滚动', oc && oc.status === 'ok'
+                ? [num(oc.weekly, 0) + '%', num(oc.monthly, 0) + '%', num(oc.rolling, 0) + '%'].join(' / ')
+                : ('不可用（' + (oc ? oc.status : '未接入') + '）')),
+              hh('div', { className: 'ldr-dim' }, (q && typeof q.ts === 'number' && q.ts > 0
+                ? ('余额快照 ' + when(q.ts) + (q.peak === true ? ' · 当前高峰时段' : ' · 当前非高峰时段'))
+                : '余额快照不可用（路由或插件未接入）')
+                + '。余额差分不是供应商实际扣费，充值会重置基线。'))),
+          section('今日费用与预算占用',
+            hh('div', null,
+              row('本地规则计价（今日，估算）', today ? ((today.currency === 'CNY' ? '¥' : '$') + num(today.cost, 6)) : (cmStatus === 'ok' ? '今日无记录（不是 0）' : ('不可用（' + (cmStatus || '未接入') + '）'))),
+              row('供应商 API 口径（今日）', today ? ((today.currency === 'CNY' ? '¥' : '$') + num(today.apiCost, 6)) : (cmStatus === 'ok' ? '今日无记录（不是 0）' : '不可用')),
+              row('调用次数 / tokens', today ? (num(today.calls, 0) + ' 次 · 入 ' + num(today.input, 0) + ' · 出 ' + num(today.output, 0) + ' · 缓存读 ' + num(today.cacheRead, 0)) : '不可用'),
+              row('本地预算已用 / 上限', budget && budget.available
+                ? (usd(budget.usedUsd) + ' / ' + usd(budget.limitUsd))
+                : (budget && budget.status === 'scope-unavailable' ? '任务授权不可确认，已置空'
+                  : (budget && budget.status === 'partial' ? '未建立（预算门禁未配置）' : ('不可用（' + (budget ? budget.status : '未接入') + '）')))),
+              row('在途预算预留', budget && budget.available ? (usd(budget.reservedUsd) + ' · ' + String(budget.reservedCount == null ? '—' : budget.reservedCount) + ' 笔') : '不可用'),
+              row('已结算 / 未知', budget && budget.available ? (String(budget.settledCount == null ? '—' : budget.settledCount) + ' / ' + String(budget.unknownCount == null ? '—' : budget.unknownCount)) : '不可用'),
+              hh('div', { className: 'ldr-dim' }, '本地估算只用于准入决策，不是服务商账单硬上限；unknown 不是 0。'))),
+          section('角色与项目费用分布',
+            hh('div', null,
+              hh('div', { className: 'ldr-dim' }, '预算账本（按 attempt 结算，金额为本地估算）'),
+              attribution && Array.isArray(attribution.byRole) && attribution.byRole.length
+                ? attribution.byRole.map(function (r) {
+                  return row('角色 · ' + String(r.key), usd(r.actualUsd) + ' · ' + num(r.count, 0) + ' 笔');
+                })
+                : hh('div', { className: 'ldr-dim' }, '没有可归因到角色的预算条目（账本未建立或本时段无执行调用）。'),
+              attribution && Array.isArray(attribution.byTask) && attribution.byTask.length
+                ? hh('div', { style: { marginTop: 6 } },
+                  hh('div', { className: 'ldr-dim' }, '按任务'),
+                  attribution.byTask.slice(0, 12).map(function (r) {
+                    return row('任务 · ' + String(r.key), usd(r.actualUsd) + ' · ' + num(r.count, 0) + ' 笔');
+                  }))
+                : null,
+              hh('div', { className: 'ldr-dim', style: { marginTop: 8 } }, '宿主调用观察（llm/stream 旁路，仅 token，未结算）'),
+              attribution && attribution.observed
+                ? row('滚动窗口', num(attribution.observed.size, 0) + ' / ' + num(attribution.observed.maxSize, 0)
+                  + ' 条 · 有 usage ' + num(attribution.observed.withUsage, 0) + ' · 无 usage ' + num(attribution.observed.withoutUsage, 0))
+                : null,
+              attribution && attribution.observedLifetime
+                ? row('进程生命周期', num(attribution.observedLifetime.observedCalls, 0) + ' 次请求 · 有 usage '
+                  + num(attribution.observedLifetime.withUsage, 0) + ' · 无 usage ' + num(attribution.observedLifetime.withoutUsage, 0)
+                  + ' · 范围外 ' + num(attribution.observedLifetime.outOfScope, 0))
+                : null,
+              attribution && Array.isArray(attribution.observedByRole) && attribution.observedByRole.length
+                ? attribution.observedByRole.map(function (r) {
+                  return row('角色 · ' + String(r.key), num(r.count, 0) + ' 次 · 入 ' + num(r.inputTokens, 0) + ' · 出 ' + num(r.outputTokens, 0));
+                })
+                : hh('div', { className: 'ldr-dim' }, '本进程尚未观察到宿主模型调用。'))),
+          section('模型使用统计（本进程观察）',
+            models.length
+              ? hh('div', null, models.slice(0, 15).map(function (m) {
+                return row(String(m.key), num(m.calls, 0) + ' 次 · 入 ' + num(m.input, 0) + ' · 出 ' + num(m.output, 0) + ' · 缓存读 ' + num(m.cacheRead, 0));
+              }))
+              : hh('div', { className: 'ldr-dim' }, '本进程没有可读的模型用量记录。')),
+          section('未归因费用',
+            attribution && typeof attribution.unattributedUsd !== 'undefined'
+              ? hh('div', null,
+                row('未归因金额', attribution.unattributedUsd === null ? '未知（不按 0）' : usd(attribution.unattributedUsd)),
+                row('未归因观察调用', attribution.unattributedObserved == null ? '—' : num(attribution.unattributedObserved, 0)),
+                hh('div', { className: 'ldr-dim' }, '这些调用在观察账本中存在但无法映射到角色/任务；不按 0 处理，也不并入已结算预算。'))
+              : hh('div', { className: 'ldr-dim' }, '观察账本不可用，无法判断是否有未归因费用。')),
+          section('数据来源与状态',
+            hh('div', null,
+              sources
+                ? hh('div', null, Object.keys(sources).map(function (k) { return row(k, srcLabel(sources[k])); }))
+                : hh('div', { className: 'ldr-dim' }, '数据源状态不可读。'),
+              d && d.pricingNotes ? hh('div', { className: 'ldr-dim', style: { marginTop: 6 } }, d.pricingNotes) : null,
+              hh('div', { className: 'ldr-dim', style: { marginTop: 6 } },
+                '生成于 ' + when(d && d.generatedAt) + '。供应商实际扣费只能以平台账单为准；本面板不把余额变化当成单次任务扣费。')))));
+    }
+
+    // 翰林院记忆面板：只读检索 + 接力包预览；写操作仍走既有确认入口，不在面板内直接改。
+    function MemoryPanel(props) {
+      const hh = h;
+      const [state, setState] = React.useState({ loading: true, error: null, data: null });
+      const [q, setQ] = React.useState('');
+      const [type, setType] = React.useState('');
+      const [status, setStatus] = React.useState('');
+      const [pack, setPack] = React.useState(null);
+      const [packErr, setPackErr] = React.useState(null);
+      const genRef = React.useRef(0);
+      const num = function (v) { return (typeof v === 'number' && Number.isFinite(v)) ? String(v) : '—'; };
+      const load = function () {
+        const gen = ++genRef.current;
+        const params = new URLSearchParams();
+        if (q.trim()) params.set('q', q.trim());
+        if (type) params.set('type', type);
+        if (status) params.set('status', status);
+        params.set('limit', '50');
+        fetch('/api/dsh-wangchao/memory?' + params.toString(), { headers: { accept: 'application/json' }, cache: 'no-store' })
+          .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; }); })
+          .then(function (res) {
+            if (gen !== genRef.current) return;
+            if (res.ok && res.body && res.body.ok !== false) setState({ loading: false, error: null, data: res.body });
+            else setState({ loading: false, error: '记忆不可用（HTTP ' + res.status + (res.body && res.body.error ? '：' + res.body.error : '') + '）', data: null });
+          })
+          .catch(function () { if (gen === genRef.current) setState({ loading: false, error: '记忆读取失败（网络异常）', data: null }); });
+      };
+      React.useEffect(function () { load(); }, []);
+      const loadPack = function () {
+        setPackErr(null);
+        fetch('/api/dsh-wangchao/memory/pack', { headers: { accept: 'application/json' }, cache: 'no-store' })
+          .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; }); })
+          .then(function (res) {
+            if (res.ok && res.body && res.body.ok !== false) setPack(res.body.pack);
+            else setPackErr('接力包不可用（HTTP ' + res.status + '）');
+          })
+          .catch(function () { setPackErr('接力包读取失败'); });
+      };
+      const rowOf = function (e) {
+        return hh('div', { key: e.id, className: 'wc-mem-item' },
+          hh('div', { className: 'wc-mem-line' },
+            hh('b', null, e.layer + ' · ' + e.type + ' · ' + e.status + (e.verified === 'verified' ? ' · 已验证' : '')),
+            hh('span', { className: 'ldr-dim' }, ' v' + num(e.version) + (e.locked ? ' · 锁定' : ''))),
+          hh('div', null, e.title || e.content),
+          e.content && e.title && e.title !== e.content ? hh('div', { className: 'ldr-dim' }, e.content) : null,
+          hh('div', { className: 'ldr-dim' },
+            '来源 ' + (e.source?.kind ?? 'manual')
+            + (e.source?.sessionId ? (' · 会话 ' + e.source.sessionId.slice(0, 12)) : '')
+            + (typeof e.source?.seq === 'number' ? (' · seq ' + e.source.seq) : '')
+            + (e.supersedes ? ' · 取代 ' + e.supersedes.slice(0, 12) : '')
+            + (e.changeReason ? ' · 原因：' + e.changeReason : '')),
+          e.score != null ? hh('div', { className: 'ldr-dim' }, '匹配分 ' + num(e.score)) : null);
+      };
+      const d = state.data;
+      return hh('div', { className: 'wc-ledger-mask', onClick: function () { if (props.onClose) props.onClose(); } },
+        hh('div', { className: 'wc-ledger-panel wc-mem-panel', onClick: function (e) { if (e && e.stopPropagation) e.stopPropagation(); } },
+          hh('div', { className: 'ldr-h' },
+            '翰林院 · 记忆',
+            hh('div', { className: 'ldr-row' },
+              hh('button', { type: 'button', className: 'ldr-btn', onClick: load }, '检索'),
+              hh('button', { type: 'button', className: 'ldr-btn', onClick: loadPack }, '接力包预览'),
+              hh('button', { type: 'button', className: 'ldr-toggle', onClick: function () { if (props.onClose) props.onClose(); } }, '关闭'))),
+          hh('div', { className: 'wc-mem-filters' },
+            hh('input', { className: 'wc-input wc-mem-q', value: q, placeholder: '中文/英文关键词', onChange: function (e) { setQ(e.target.value); } }),
+            hh('button', { type: 'button', className: 'ldr-btn' + (type === '' ? ' on' : ''), onClick: function () { setType(''); } }, '全部类型'),
+            ['Fact', 'Claim', 'Hypothesis', 'Decision', 'Rule'].map(function (t) {
+              return hh('button', { key: t, type: 'button', className: 'ldr-btn' + (type === t ? ' on' : ''), onClick: function () { setType(t); } }, t);
+            }),
+            hh('button', { type: 'button', className: 'ldr-btn' + (status === 'active' ? ' on' : ''), onClick: function () { setStatus(status === 'active' ? '' : 'active'); } }, '仅有效')),
+          state.loading ? hh('div', { className: 'ldr-dim' }, '读取中…') : null,
+          state.error ? hh('div', { className: 'ldr-err', role: 'alert' }, state.error) : null,
+          d ? hh('div', { className: 'wc-mem-meta' },
+            '共 ' + num(d.total) + ' 条 · 有效 ' + num(d.counts.active) + ' · 候选 ' + num(d.counts.candidate)
+            + ' · 历史 ' + num(d.counts.superseded) + ' · 冲突 ' + num(d.conflicts) + ' · 锁定 ' + num(d.counts.locked)) : null,
+          packErr ? hh('div', { className: 'wc-censor-warn' }, packErr) : null,
+          pack ? hh('div', { className: 'wc-mem-pack' },
+            hh('div', { className: 'ldr-dim' }, '接力包（只读）：目标 ' + (pack.goal ?? '未设置') + ' · 事实 ' + num(pack.facts.length)
+              + ' · 决策 ' + num(pack.decisions.length) + ' · 未完成任务 ' + num(pack.openTasks.length) + ' · 锚点 ' + num(pack.anchors.length)
+              + ' · 摘要 ' + num(pack.summaries.length)),
+            pack.gaps && pack.gaps.length ? hh('div', { className: 'ldr-dim' }, '缺口：' + pack.gaps.join('、')) : null) : null,
+          d ? hh('div', { className: 'wc-mem-list' },
+            d.entries.length === 0
+              ? hh('div', { className: 'ldr-dim' }, '没有匹配的记忆（不代表没有数据，请调整筛选）')
+              : d.entries.map(rowOf)) : null,
+          hh('div', { className: 'ldr-dim', style: { marginTop: 8 } },
+            '只读展示：模型生成的主张仅作为候选，不会自动升级为事实；写操作需在既有确认入口完成。')));
+    }
+
+    // 首辅任期与交接面板：只读快照 + 受控迁移（正式切换需二次确认）。
+    function TermPanel(props) {
+      const hh = h;
+      const [state, setState] = React.useState({ loading: true, error: null, data: null });
+      const [history, setHistory] = React.useState(null);
+      const [notice, setNotice] = React.useState(null);
+      const [armed, setArmed] = React.useState(false);
+      const [succession, setSuccession] = React.useState(null);
+      const genRef = React.useRef(0);
+      const load = function () {
+        const gen = ++genRef.current;
+        fetch('/api/dsh-wangchao/term', { headers: { accept: 'application/json' }, cache: 'no-store' })
+          .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; }); })
+          .then(function (res) {
+            if (gen !== genRef.current) return;
+            if (res.ok && res.body && res.body.ok !== false) setState({ loading: false, error: null, data: res.body });
+            else setState({ loading: false, error: '任期不可用（HTTP ' + res.status + '）', data: null });
+          })
+          .catch(function () { if (gen === genRef.current) setState({ loading: false, error: '任期读取失败', data: null }); });
+      };
+      const loadHistory = function () {
+        fetch('/api/dsh-wangchao/term/history', { headers: { accept: 'application/json' }, cache: 'no-store' })
+          .then(function (r) { return r.json(); })
+          .then(function (j) { if (j && j.ok) setHistory(j.history || []); })
+          .catch(function () {});
+      };
+      React.useEffect(function () { load(); loadHistory(); }, []);
+      const post = function (path, body) {
+        setNotice(null);
+        return fetch('/api/dsh-wangchao' + path, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(Object.assign({ confirm: true }, body || {})),
+        }).then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; }); })
+          .then(function (res) {
+            const b = res.body || {};
+            if (res.ok && b.ok !== false) {
+              setNotice('操作完成：' + path);
+              load(); loadHistory();
+              if (typeof props.onChanged === 'function') props.onChanged();
+            } else setNotice('操作失败（HTTP ' + res.status + '）：' + (b.error || b.code || '未知原因'));
+            return res;
+          })
+          .catch(function () { setNotice('操作失败：网络异常'); });
+      };
+      const d = state.data;
+      const cur = d && d.current;
+      const health = d && d.health;
+      const handoff = d && d.handoff;
+      const stateLabel = cur ? cur.stateLabel : '未建立任期';
+      return hh('div', { className: 'wc-ledger-mask', onClick: function () { if (props.onClose) props.onClose(); } },
+        hh('div', { className: 'wc-ledger-panel wc-mem-panel', onClick: function (e) { if (e && e.stopPropagation) e.stopPropagation(); } },
+          hh('div', { className: 'ldr-h' }, '首辅任期与交接',
+            hh('div', { className: 'ldr-row' },
+              hh('button', { type: 'button', className: 'ldr-btn', onClick: load }, '刷新'),
+              hh('button', { type: 'button', className: 'ldr-toggle', onClick: function () { if (props.onClose) props.onClose(); } }, '关闭'))),
+          state.loading ? hh('div', { className: 'ldr-dim' }, '读取中…') : null,
+          state.error ? hh('div', { className: 'ldr-err', role: 'alert' }, state.error) : null,
+          d ? hh('div', { className: 'wc-mem-item' },
+            hh('div', null, '当前：' + (cur ? ('第 ' + cur.seq + ' 任 · ' + cur.name + ' · ' + stateLabel) : '未建立任期')),
+            cur ? hh('div', { className: 'ldr-dim' }, '任期 ' + cur.id + ' · epoch ' + cur.epoch
+              + ' · 起始 ' + new Date(cur.startedAt).toLocaleString()
+              + (cur.model ? (' · 模型 ' + cur.model) : ' · 模型未记录')) : null,
+            hh('div', { className: 'ldr-dim' }, '上下文健康：' + (health && health.percent != null
+              ? (health.percent + '%（' + health.status + '）')
+              : '未知（宿主未提供窗口容量，不伪造百分比）')),
+            hh('div', { className: 'ldr-dim' }, '交接包：' + (handoff
+              ? (handoff.id + ' · 授权版本 ' + handoff.authorizationRevision + ' · 完整性 ' + (handoff.integrityOk ? '通过' : '失败')
+                + ' · 快照 ' + (handoff.fresh ? '有效' : '已失效'))
+              : '尚未生成'))) : null,
+          d && !cur ? hh('div', { className: 'ldr-row', style: { marginTop: 8 } },
+            hh('button', { type: 'button', className: 'ldr-btn', onClick: function () { post('/term/begin', {}); } }, '建立首任任期')) : null,
+          d && cur ? hh('div', { className: 'ldr-row', style: { marginTop: 8, flexWrap: 'wrap' } },
+            hh('button', { type: 'button', className: 'ldr-btn', disabled: cur.state !== 'ACTIVE', onClick: function () { post('/term/prepare'); } }, '准备交接'),
+            hh('button', { type: 'button', className: 'ldr-btn', disabled: cur.state !== 'PREPARING' && cur.state !== 'VALIDATING', onClick: function () { post('/term/validate'); } }, '执行验收'),
+            hh('button', {
+              type: 'button', className: 'ldr-btn' + (armed ? ' on' : ''),
+              disabled: cur.state !== 'SWITCH_READY',
+              onClick: function () {
+                if (!armed) { setArmed(true); setNotice('再次点击确认正式切换（旧任期将退休）'); return; }
+                setArmed(false); post('/term/switch', { reason: '用户授权换届' });
+              },
+            }, armed ? '确认正式切换' : '正式切换'),
+            hh('button', { type: 'button', className: 'ldr-btn', disabled: cur.state === 'RETIRED' || cur.state === 'BLOCKED', onClick: function () { post('/term/block', { reason: '用户/都察院阻断' }); } }, '阻断'),
+            hh('button', {
+              type: 'button', className: 'ldr-btn',
+              onClick: function () {
+                fetch('/api/dsh-wangchao/term/succession', { headers: { accept: 'application/json' }, cache: 'no-store' })
+                  .then(function (r) { return r.json(); })
+                  .then(function (j) { if (j && j.ok) setSuccession(j); else setNotice('继任视图不可用'); })
+                  .catch(function () { setNotice('继任视图读取失败'); });
+              },
+            }, '继任视图预览')) : null,
+          succession ? hh('div', { className: 'wc-mem-pack' },
+            hh('div', { className: 'ldr-dim' }, '继任初始化（只读）：目标 ' + (succession.pack.goal ?? '未设置')
+              + ' · 事实 ' + succession.pack.facts + ' · 决策 ' + succession.pack.decisions
+              + ' · 未完成任务 ' + succession.pack.openTasks + ' · 未决假设 ' + succession.pack.openHypotheses
+              + ' · 锚点 ' + succession.pack.anchors),
+            hh('div', { className: 'ldr-dim' }, '上下文令牌：P0 ' + succession.context.tokens.p0 + ' / P1 ' + succession.context.tokens.p1
+              + ' / P2 ' + succession.context.tokens.p2 + ' / P3 ' + succession.context.tokens.p3
+              + (succession.context.blocked ? ' · 已阻断（P0 超预算）' : '')
+              + (succession.context.injectionSuspects.length ? (' · 注入标记 ' + succession.context.injectionSuspects.length) : '')),
+            hh('div', { className: 'ldr-dim' }, succession.note || '')) : null,
+          notice ? hh('div', { className: 'ldr-dim', role: 'status', style: { marginTop: 6 } }, notice) : null,
+          d && Array.isArray(d.audit) && d.audit.length ? hh('div', { style: { marginTop: 8 } },
+            hh('div', { className: 'ldr-dim' }, '审计（最近 ' + d.audit.length + ' 条）'),
+            d.audit.slice(-8).map(function (a, i) {
+              return hh('div', { key: 'a' + i, className: 'ldr-dim' }, new Date(a.at).toLocaleTimeString() + ' · ' + a.action + ' · ' + (a.detail || ''));
+            })) : null,
+          history && history.length ? hh('div', { style: { marginTop: 8 } },
+            hh('div', { className: 'ldr-dim' }, '历任首辅：' + history.length),
+            history.map(function (t, i) {
+              return hh('div', { key: 'h' + i, className: 'ldr-dim' },
+                '第 ' + t.seq + ' 任 · ' + t.name + ' · ' + new Date(t.startedAt).toLocaleDateString()
+                + (t.endedAt ? (' → ' + new Date(t.endedAt).toLocaleDateString()) : '')
+                + (t.retireReason ? (' · ' + t.retireReason) : ''));
+            })) : null,
+          hh('div', { className: 'ldr-dim', style: { marginTop: 8 } },
+            '交接准备完成不等于换届成功；正式切换需用户二次确认，且不自动创建宿主首辅会话。')));
+    }
+
+    // 统一奏折收件箱：只读投影 + 导航；审批仍在原模块完成。
+    function InboxPanel(props) {
+      const hh = h;
+      const [state, setState] = React.useState({ loading: true, error: null, data: null });
+      const [tab, setTab] = React.useState('inbox');
+      const [charter, setCharter] = React.useState(null);
+      const [charterErr, setCharterErr] = React.useState(null);
+      const genRef = React.useRef(0);
+      const load = function () {
+        const gen = ++genRef.current;
+        fetch('/api/dsh-wangchao/inbox', { headers: { accept: 'application/json' }, cache: 'no-store' })
+          .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; }); })
+          .then(function (res) {
+            if (gen !== genRef.current) return;
+            if (res.ok && res.body && res.body.ok !== false) setState({ loading: false, error: null, data: res.body });
+            else setState({ loading: false, error: '收件箱不可用（HTTP ' + res.status + '）', data: null });
+          })
+          .catch(function () { if (gen === genRef.current) setState({ loading: false, error: '收件箱读取失败', data: null }); });
+      };
+      const loadCharter = function () {
+        setCharterErr(null);
+        fetch('/api/dsh-wangchao/charter', { headers: { accept: 'application/json' }, cache: 'no-store' })
+          .then(function (r) { return r.json(); })
+          .then(function (j) { if (j && j.ok) setCharter(j.charter); else setCharterErr('宪章不可用'); })
+          .catch(function () { setCharterErr('宪章读取失败'); });
+      };
+      React.useEffect(function () { load(); }, []);
+      const d = state.data;
+      const nav = function (target) {
+        if (typeof props.onNavigate === 'function') props.onNavigate(target);
+      };
+      const itemRow = function (it, i) {
+        const sev = it.severity === 'high' ? '[高]' : (it.severity === 'medium' ? '[中]' : '[低]');
+        return hh('div', { key: it.id + '-' + i, className: 'wc-mem-item' },
+          hh('div', { className: 'wc-mem-line' },
+            hh('b', null, sev + ' ' + it.source + ' · ' + it.type),
+            hh('span', { className: 'ldr-dim' }, it.at ? new Date(it.at).toLocaleString() : '')),
+          hh('div', null, it.title),
+          it.detail ? hh('div', { className: 'ldr-dim' }, it.detail) : null,
+          Array.isArray(it.evidence) && it.evidence.length
+            ? hh('div', { className: 'ldr-dim' }, '证据：' + it.evidence.map(function (e) { return (e.kind || '?') + (e.ref ? ':' + e.ref : ''); }).join('；'))
+            : null,
+          hh('div', { className: 'ldr-row', style: { marginTop: 4 } },
+            (it.actions || []).map(function (a, j) {
+              return hh('button', { key: 'a' + j, type: 'button', className: 'ldr-btn', onClick: function () { nav(a.target); } }, '前往处理');
+            }),
+            hh('span', { className: 'ldr-dim' }, '模块：' + (it.moduleRef ? it.moduleRef.module : '?'))));
+      };
+      return hh('div', { className: 'wc-ledger-mask', onClick: function () { if (props.onClose) props.onClose(); } },
+        hh('div', { className: 'wc-ledger-panel wc-mem-panel', onClick: function (e) { if (e && e.stopPropagation) e.stopPropagation(); } },
+          hh('div', { className: 'ldr-h' }, '奏折收件箱',
+            hh('div', { className: 'ldr-row' },
+              hh('button', { type: 'button', className: 'ldr-btn' + (tab === 'inbox' ? ' on' : ''), onClick: function () { setTab('inbox'); load(); } }, '待办'),
+              hh('button', {
+                type: 'button', className: 'ldr-btn' + (tab === 'charter' ? ' on' : ''),
+                onClick: function () { setTab('charter'); loadCharter(); },
+              }, '宪章'),
+              hh('button', { type: 'button', className: 'ldr-toggle', onClick: function () { if (props.onClose) props.onClose(); } }, '关闭'))),
+          tab === 'inbox' ? hh('div', null,
+            state.loading ? hh('div', { className: 'ldr-dim' }, '读取中…') : null,
+            state.error ? hh('div', { className: 'ldr-err', role: 'alert' }, state.error + '（不显示为正常）') : null,
+            d ? hh('div', { className: 'wc-mem-meta' }, '待办 ' + d.counts.total + ' · 高 ' + d.counts.high + ' · 中 ' + d.counts.medium + ' · 低 ' + d.counts.low) : null,
+            d ? hh('div', { className: 'wc-mem-list' },
+              d.items.length === 0
+                ? hh('div', { className: 'ldr-dim' }, '当前没有待办事项')
+                : d.items.map(itemRow)) : null,
+            d ? hh('div', { className: 'ldr-dim', style: { marginTop: 8 } }, d.note) : null) : null,
+          tab === 'charter' ? hh('div', null,
+            charterErr ? hh('div', { className: 'ldr-err', role: 'alert' }, charterErr) : null,
+            charter ? hh('div', null,
+              hh('div', { className: 'wc-mem-meta' }, '宪章版本 ' + charter.version
+                + ' · 授权规则版本 ' + (charter.rules.revision == null ? '未知' : charter.rules.revision)
+                + ' · epoch ' + (charter.rules.epoch == null ? '未知' : charter.rules.epoch)),
+              hh('div', { className: 'wc-mem-list' },
+                charter.articles.map(function (a) {
+                  return hh('div', { key: a.id, className: 'wc-mem-item' },
+                    hh('div', { className: 'wc-mem-line' }, hh('b', null, a.id + ' ' + a.title)),
+                    hh('div', null, a.text),
+                    hh('div', { className: 'ldr-dim' }, '门禁：' + (a.gates || []).join('；')));
+                })),
+              hh('div', { className: 'ldr-dim', style: { marginTop: 8 } }, charter.note),
+              hh('div', { className: 'ldr-dim' }, charter.rules.note)) : hh('div', { className: 'ldr-dim' }, '读取中…')) : null));
+    }
+
     // v0.4.0-alpha 御书房（独立窗口）：顶栏报告条 + 三栏 + 底部四卡。
     // 一期能力边界：中栏可发消息并显示回执；完整回复/工具审批/代码高亮请到主窗口。
     function WarRoom(props) {
       const ov = props.ov;
       const ss = props.ss;
       const [ledgerOpen, setLedgerOpen] = React.useState(false);
+      const [treasuryOpen, setTreasuryOpen] = React.useState(false);
+      const [memoryOpen, setMemoryOpen] = React.useState(false);
+      const [termOpen, setTermOpen] = React.useState(false);
+      const [inboxOpen, setInboxOpen] = React.useState(false);
+      const [inboxCounts, setInboxCounts] = React.useState(null);
+      React.useEffect(function () {
+        const load = function () {
+          fetch('/api/dsh-wangchao/inbox', { headers: { accept: 'application/json' }, cache: 'no-store' })
+            .then(function (r) { return r.json().catch(function () { return null; }); })
+            .then(function (j) { if (j && j.ok && j.counts) setInboxCounts(j.counts); })
+            .catch(function () {});
+        };
+        load();
+        const timer = setInterval(load, 60000);
+        return function () { clearInterval(timer); };
+      }, []);
+      const [termInfo, setTermInfo] = React.useState(null);
+      const [termTick, setTermTick] = React.useState(0);
+      const termGenRef = React.useRef(0);
+      React.useEffect(function () {
+        const load = function () {
+          const gen = ++termGenRef.current;
+          fetch('/api/dsh-wangchao/term', { headers: { accept: 'application/json' }, cache: 'no-store' })
+            .then(function (r) { return r.json().catch(function () { return null; }); })
+            .then(function (j) { if (gen === termGenRef.current && j && j.ok) setTermInfo(j); })
+            .catch(function () {});
+        };
+        load();
+        const timer = setInterval(load, 30000);
+        return function () { termGenRef.current += 1; clearInterval(timer); };
+      }, [termTick]);
+      const [treasuryData, setTreasuryData] = React.useState(null);
+      const [treasuryError, setTreasuryError] = React.useState(null);
+      const [treasuryBusy, setTreasuryBusy] = React.useState(false);
+      const treasuryGenRef = React.useRef(0);
+      // 都察院统一告警：只读路由，30s 轮询；失败显示不可用，不冒充正常。
+      const [anomalies, setAnomalies] = React.useState(null);
+      const [anomalyErr, setAnomalyErr] = React.useState(null);
+      const [alertsOpen, setAlertsOpen] = React.useState(false);
+      const anomalyGenRef = React.useRef(0);
+      const loadAnomalies = function () {
+        const gen = ++anomalyGenRef.current;
+        return fetch('/api/dsh-wangchao/anomalies', { headers: { accept: 'application/json' }, cache: 'no-store' })
+          .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; }); })
+          .then(function (res) {
+            if (gen !== anomalyGenRef.current) return;
+            if (res.ok && res.body && res.body.ok !== false) { setAnomalies(res.body); setAnomalyErr(null); }
+            else { setAnomalies(null); setAnomalyErr('HTTP ' + res.status + (res.body && res.body.error ? '：' + res.body.error : '')); }
+          })
+          .catch(function () { if (gen === anomalyGenRef.current) { setAnomalies(null); setAnomalyErr('网络异常'); } });
+      };
+      React.useEffect(function () {
+        loadAnomalies();
+        const timer = setInterval(loadAnomalies, 30000);
+        return function () { anomalyGenRef.current += 1; clearInterval(timer); };
+      }, []);
       // 对话区自动跟随最新消息：只滚消息容器，不带动整页与输入框。
       const msgRef = React.useRef(null);
       const [bar, setBar] = React.useState(null);
@@ -1408,6 +1930,10 @@ window.__ModuleLoader__.load({
         if (el && typeof el.scrollHeight === 'number') el.scrollTop = el.scrollHeight;
       }, [messages.length, sendMsg, streamNote]);
       const [sending, setSending] = React.useState(false);
+      // 上一条投递的回执：用户再次发送前必须先核对它到底有没有送达，
+      // 避免「重复发送一条可能已被接收的消息」（也绝不自动重发）。
+      const lastDeliveryRef = React.useRef(null);
+      const deliveryTimerRef = React.useRef(null);
       const [hanlinBusy, setHanlinBusy] = React.useState(false);
       const hanlinBusyRef = React.useRef(false);
       const [hanlinMsg, setHanlinMsg] = React.useState(null);
@@ -1461,7 +1987,7 @@ window.__ModuleLoader__.load({
       const [searchBusy, setSearchBusy] = React.useState(false);
       const [searchErr, setSearchErr] = React.useState(null);
       const searchGenRef = React.useRef(0);
-      // P1-1 灵感收件箱：与项目共用 editRevision 与授权边界，不新建第二套工作台。
+      // 灵感收件箱：与项目共用 editRevision 与授权边界，不新建第二套工作台。
       const [ideas, setIdeas] = React.useState(null);
       const [ideaDraft, setIdeaDraft] = React.useState('');
       const [ideaSource, setIdeaSource] = React.useState('');
@@ -1612,7 +2138,11 @@ window.__ModuleLoader__.load({
       }, []);
 
       React.useEffect(function () {
-        return function () { ackGenRef.current += 1; };
+        return function () {
+          ackGenRef.current += 1;
+          // 组件卸载后不再回调回执查询，避免对已卸载组件 setState。
+          if (deliveryTimerRef.current !== null) { clearTimeout(deliveryTimerRef.current); deliveryTimerRef.current = null; }
+        };
       }, []);
 
       React.useEffect(function () {
@@ -2200,9 +2730,68 @@ window.__ModuleLoader__.load({
           .catch(function () { if (gen === opGenRef.current) { setOpBusy(false); setOpError(true); setOpMsg('网络错误：草稿已保留'); } return false; });
       };
 
+      // 投递回执文案：只有后端核对到「进了会话」才允许说送达；
+      // submitted / timeout-unknown 一律说成未确认，failed 必须给原因。
+      const describeDelivery = function (d) {
+        const st = d && d.state;
+        if (st === 'replied') return '首辅已回复';
+        if (st === 'dispatched') return '首辅已开始处理';
+        if (st === 'accepted') return '已送达首辅会话，等待回复';
+        if (st === 'submitted') return '已提交，尚未确认进入会话（不会自动重发；可稍后核对）';
+        if (st === 'timeout-unknown') return '结果未知：没取到确认，也不会自动重发，请先核对再决定';
+        if (st === 'stale-session') return '原议事会话已结束：该消息的迟到回复不会进入当前议事窗口';
+        if (st === 'cancelled') return '已取消：' + ((d && d.error) || '会话或只读守卫已不可用');
+        if (st === 'failed') return '投递失败：' + ((d && d.error) || (d && d.code) || '未知原因');
+        return null;
+      };
+      const fetchDelivery = function (clientMessageId) {
+        return fetch('/api/dsh-wangchao/role/message/status?clientMessageId=' + encodeURIComponent(clientMessageId),
+          { headers: { accept: 'application/json' } })
+          .then(function (r) {
+            return r.json().catch(function () { return null; })
+              .then(function (j) { return { status: r.status, json: j }; });
+          })
+          .then(function (res) {
+            const j = res.json || {};
+            if (j && j.state) return j;
+            return { state: 'timeout-unknown', error: '回执查询失败（HTTP ' + res.status + '）' };
+          })
+          .catch(function (e) {
+            return { state: 'timeout-unknown', error: '回执查询失败：' + (e && e.message ? e.message : e) };
+          });
+      };
+      const refreshLastDelivery = function () {
+        const last = lastDeliveryRef.current;
+        if (!last || !last.clientMessageId) return Promise.resolve(null);
+        return fetchDelivery(last.clientMessageId).then(function (j) {
+          const st = (j && j.state) || 'timeout-unknown';
+          lastDeliveryRef.current = { clientMessageId: last.clientMessageId, state: st, at: last.at };
+          const t = describeDelivery(j);
+          if (t) setSendMsg(t);
+          return j;
+        });
+      };
+      const isTerminalDelivery = function (st) {
+        return st === 'replied' || st === 'failed' || st === 'cancelled' || st === 'stale-session' || st === 'timeout-unknown';
+      };
       const send = function () {
         const value = String(text || '').trim();
         if (!value || sending) return;
+        // 重试前先核查上一条：未到终态就先查状态，查到已送达时要求用户再按一次确认，
+        // 不做静默重复投递。
+        const last = lastDeliveryRef.current;
+        if (last && !isTerminalDelivery(last.state)) {
+          setSending(true);
+          setSendMsg('正在核对上一条投递…');
+          refreshLastDelivery().then(function (j) {
+            setSending(false);
+            const st = (j && j.state) || 'timeout-unknown';
+            if (st === 'accepted' || st === 'dispatched' || st === 'submitted' || st === 'replied') {
+              setSendMsg('上一条已经送出（' + (describeDelivery(j) || st) + '）。确认要再发一条吗？再点一次发送即重复投递。');
+            }
+          }).catch(function () { setSending(false); });
+          return;
+        }
         // 乐观渲染：用户气泡 + 思考占位立即出现，轮询临时切到 1.2s；
         // 只有读到新的 assistant 消息才撤销占位并恢复低频，不靠“发送成功”冒充回复已到。
         const before = latestSeqRef.current;
@@ -2231,10 +2820,28 @@ window.__ModuleLoader__.load({
             function () { return { status: r.status, json: null }; });
         }).then(function (res) {
           const j = res.json || {};
-          if (j.ok === true) {
-            setSendMsg('已投递给首辅（' + (j.msgId || '无 msgId') + '）。回复会出现在本页流水；完整会话可点「在主窗展开」查看。');
-            setText('');
+          if (j.ok === true && j.state) {
+            lastDeliveryRef.current = { clientMessageId: clientMessageId, state: j.state, at: Date.now() };
+            const note = describeDelivery(j);
+            if (j.state === 'accepted' || j.state === 'dispatched' || j.state === 'replied') {
+              // 只有核对到真的进了会话才允许清空输入框
+              setSendMsg(note || '已送达');
+              setText('');
+            } else {
+              // submitted / 其它未确认：保留输入框原文，用户可自行决定是否重发
+              setSendMsg(note || '已提交（未确认）');
+            }
+            if (deliveryTimerRef.current !== null) clearTimeout(deliveryTimerRef.current);
+            deliveryTimerRef.current = setTimeout(function () {
+              deliveryTimerRef.current = null;
+              refreshLastDelivery();
+            }, 2500);
+          } else if (j.ok === true) {
+            // 后端没返回回执状态（旧版本）：绝不说成送达
+            lastDeliveryRef.current = { clientMessageId: clientMessageId, state: 'submitted', at: Date.now() };
+            setSendMsg('已提交，但本宿主没有返回回执状态，无法确认是否进入会话（不会自动重发）');
           } else {
+            lastDeliveryRef.current = null;
             failSend('投递失败：' + (j.error || ('HTTP ' + res.status)));
           }
         }).catch(function (e) {
@@ -3049,6 +3656,40 @@ window.__ModuleLoader__.load({
           h('div', null, '触发时间：' + stampText(censorFreeze.at) + (censorFreeze.pendingAckAt ? (' · 最近确认：' + stampText(censorFreeze.pendingAckAt)) : '')),
           h('div', null, '触发规则码：' + (freezeCodes.length > 0 ? freezeCodes.join('、') : '由当前可见范围外规则触发，请先核查采集范围或服务端巡检日志')),
           h('div', null, '冻结范围：仅阻断新任务派发与自动/手动摘要请求；首辅只读对话仍可使用')) : null,
+        // v0.6.0 WP02 统一告警：来源/类型/严重度/状态/首末时间/证据/建议；已恢复不留在活跃。
+        h('div', { className: 'wc-censor-alerts' },
+          h('div', { className: 'wc-censor-alert-head' },
+            h('span', null, (function () {
+              if (anomalyErr) return '统一告警：不可用';
+              if (!anomalies || !anomalies.counts) return '统一告警：未就绪';
+              const c = anomalies.counts;
+              return '统一告警：活跃 ' + n(c.active) + '（高 ' + n(c.high) + ' / 中 ' + n(c.medium) + ' / 低 ' + n(c.low) + '） · 已恢复 ' + n(c.recovered);
+            })()),
+            h('button', { type: 'button', className: 'ldr-toggle', onClick: function () { setAlertsOpen(function (v) { return !v; }); },
+              disabled: anomalyErr || !anomalies }, alertsOpen ? '收起' : '展开明细')),
+          anomalyErr ? h('div', { className: 'wc-censor-warn' }, '告警不可用：' + anomalyErr + '（不显示为正常）') : null,
+          alertsOpen && anomalies ? h('div', { className: 'wc-censor-findings' },
+            anomalies.active.length === 0
+              ? h('div', { className: 'ldr-dim' }, '当前没有活跃告警')
+              : anomalies.active.map(function (a, idx) {
+                const sevLabel = a.severity === 'high' ? '[高]' : (a.severity === 'medium' ? '[中]' : '[低]');
+                const ev = Array.isArray(a.evidence) && a.evidence.length
+                  ? a.evidence.map(function (e) { return (e.kind || '?') + (e.ref ? ':' + e.ref : '') + (typeof e.seq === 'number' ? ' seq ' + e.seq : ''); }).join('；')
+                  : null;
+                return h('div', { key: a.id + '-' + idx, className: 'wc-censor-item ' + (a.severity === 'high' ? 'violation' : 'unknown') },
+                  h('div', null, sevLabel + ' ' + a.source + ' · ' + a.type + ' · ' + a.title),
+                  a.detail ? h('div', { className: 'ldr-dim' }, a.detail) : null,
+                  h('div', { className: 'ldr-dim' }, '首次 ' + stampText(a.firstAt) + ' · 最近 ' + stampText(a.lastAt) + ' · 出现 ' + n(a.seen) + ' 次'),
+                  ev ? h('div', { className: 'ldr-dim' }, '证据：' + ev) : h('div', { className: 'ldr-dim' }, '证据：无可定位记录（按 unknown 处理）'),
+                  a.advice ? h('div', { className: 'ldr-dim' }, '建议：' + a.advice) : null);
+              }),
+            anomalies.recovered.length > 0 ? h('div', { style: { marginTop: 6 } },
+              h('div', { className: 'ldr-dim' }, '已恢复（不计入活跃）：' + n(anomalies.recovered.length)),
+              anomalies.recovered.slice(0, 10).map(function (a, idx) {
+                return h('div', { key: 'r-' + a.id + '-' + idx, className: 'ldr-dim' },
+                  a.source + ' · ' + a.title + ' · 恢复于 ' + stampText(a.recoveredAt));
+              })) : null,
+            h('div', { className: 'ldr-dim', style: { marginTop: 4 } }, anomalies.note || '')) : null),
         censorate ? h('div', { className: 'wc-censor-findings' },
           censorFindings.length === 0
             ? h('div', { className: 'ldr-dim' }, '当前可见范围内无巡查告警或未知项')
@@ -3199,13 +3840,35 @@ window.__ModuleLoader__.load({
             h('div', { className: 'ldr-dim' }, projStatus && projStatus.at ? ('更新于 ' + timeText(projStatus.at)) : '尚未执行')),
         },
         {
+          key: 'term',
+          label: '首辅任期',
+          node: h('div', { key: 'term', className: 'wc-card', style: { cursor: 'pointer' }, onClick: function () { setTermOpen(true); } },
+            h('h4', null, '首辅任期 · 交接'),
+            h('div', { className: 'v' }, termInfo && termInfo.current
+              ? ('第 ' + termInfo.current.seq + ' 任 · ' + termInfo.current.name + ' · ' + termInfo.current.stateLabel)
+              : '未建立任期'),
+            h('div', { className: 'ldr-dim' }, '上下文：' + (termInfo && termInfo.health && termInfo.health.percent != null
+              ? (termInfo.health.percent + '%')
+              : '未知')))
+        },
+        {
+          key: 'inbox',
+          label: '奏折收件箱',
+          node: h('div', { key: 'inbox', className: 'wc-card', style: { cursor: 'pointer' }, onClick: function () { setInboxOpen(true); } },
+            h('h4', null, '奏折收件箱'),
+            h('div', { className: 'v' }, inboxCounts ? (inboxCounts.total + ' 件待办') : '未读'),
+            h('div', { className: 'ldr-dim' }, inboxCounts
+              ? ('高 ' + inboxCounts.high + ' · 中 ' + inboxCounts.medium + ' · 低 ' + inboxCounts.low)
+              : '点击查看')),
+        },
+        {
           key: 'treasury',
           label: '国库账本',
-          node: h('div', { key: 'treasury', className: 'wc-card' },
-            h('h4', null, '国库账本'),
+          node: h('div', { key: 'treasury', className: 'wc-card', style: { cursor: 'pointer' }, onClick: function () { setTreasuryOpen(true); } },
+            h('h4', null, '国库账本 · 展开明细'),
             h('div', { className: 'v' }, treasuryMain),
             h('div', { className: 'ldr-dim' }, treasurySub),
-            h('div', { className: 'wc-budget-ref-row' },
+            h('div', { className: 'wc-budget-ref-row', onClick: function (e) { if (e && e.stopPropagation) e.stopPropagation(); } },
               h('input', {
                 className: 'wc-input wc-budget-ref-input wc-budget-daily-ref',
                 value: refCaps.daily,
@@ -3235,7 +3898,8 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   className: 'ldr-btn',
                   onClick: function () { setHanlinOpen(true); },
-                }, '查看奏折') : null),
+                }, '查看奏折') : null,
+                h('button', { type: 'button', className: 'ldr-btn', onClick: function () { setMemoryOpen(true); } }, '打开记忆')),
               hanlinMsg ? h('div', { className: 'ldr-dim' }, hanlinMsg) : null);
           })(),
         },
@@ -3293,6 +3957,26 @@ window.__ModuleLoader__.load({
         h('div', { className: 'wc-grid' }, left, middle, right), cardToggles, bottom,
         evidencePanel,
         hanlinDrawer,
+        treasuryOpen ? h(TreasuryPanel, { onClose: function () { setTreasuryOpen(false); } }) : null,
+        memoryOpen ? h(MemoryPanel, { onClose: function () { setMemoryOpen(false); } }) : null,
+        termOpen ? h(TermPanel, { onClose: function () { setTermOpen(false); }, onChanged: function () { setTermTick(function (t) { return t + 1; }); } }) : null,
+        inboxOpen ? h(InboxPanel, {
+          onClose: function () { setInboxOpen(false); },
+          onNavigate: function (target) {
+            setInboxOpen(false);
+            if (target === 'treasury') setTreasuryOpen(true);
+            if (target === 'memory') setMemoryOpen(true);
+            if (target === 'term') setTermOpen(true);
+            if (target === 'work') setLedgerOpen(true);
+            // 都察院是右栏常驻视图：滚动定位，不另开抽屉。
+            if (target === 'censorate') {
+              setTimeout(function () {
+                const el = document.querySelector('.wc-col');
+                if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }, 60);
+            }
+          },
+        }) : null,
         ledgerOpen
           ? h('div', { className: 'wc-ledger-mask', onClick: function () { setLedgerOpen(false); } },
               h('div', {
@@ -4406,7 +5090,7 @@ window.__ModuleLoader__.load({
               ? ((chief.open ? '已创建' : '已关闭') + ' · ' + (chief.cwd || '无 cwd'))
               : '未创建')),
           chief.exists && ov.observeOnly !== true ? h('div', { className: 'ldr-dim' }, 'id ' + String(chief.sessionId || '').slice(0, 28)) : null,
-          // R5：模型来源如实展示。复用宿主 agent 时的 provider/model 来自宿主那次 resume，
+          // 模型来源如实展示。复用宿主 agent 时的 provider/model 来自宿主那次 resume，
           // 读不到就显示未知，不用插件配置冒充。
           chief.exists && ov.observeOnly !== true ? h('div', { className: 'ldr-dim' },
             (function () {
@@ -4420,11 +5104,11 @@ window.__ModuleLoader__.load({
               }
               return '模型：' + String(chief.provider) + ' / ' + String(chief.model || '默认') + '（' + label + '）';
             })()) : null,
-          // R5：宿主持有句柄时说明释放语义，避免用户以为 release 已经把句柄还回去了。
+          // 宿主持有句柄时说明释放语义，避免用户以为 release 已经把句柄还回去了。
           chief.exists && chief.handleOwnership === 'host' ? h('div', { className: 'ldr-dim' },
             '句柄：由宿主持有（插件无法 dispose；release 会如实报 released:false，需在界面关闭该会话或重启）') : null,
           // 归组结果：侧栏按 workspace 分组，未归组时必须说清原因，
-          // 否则就是「召见了首辅，但侧栏找不到」（R2 u11/u12）。
+          // 否则就是「召见了首辅，但侧栏找不到」。
           chief.exists && ov.observeOnly !== true ? h('div', { className: 'ldr-dim' },
             (function () {
               const wa = chief.workspaceAttach;
@@ -4831,7 +5515,7 @@ window.__ModuleLoader__.load({
       }, 'leader-ui: composer block cleanup');
       // 常驻 composer block 同步：不依赖御书房面板是否挂载。
       // 判定来源是服务端 GET /chief 的 blockedSessions —— 与宿主 agent/pre-step 的
-      // chiefBlockOf 同源，覆盖退休旧首辅、换代后的旧会话、孤儿登记（R2 u15 的缺口）。
+      // chiefBlockOf 同源，覆盖退休旧首辅、换代后的旧会话、孤儿登记。
       // 不再只看「当前 chief」：旧首辅不是当前 chief，但同样会被宿主拒绝。
       // 请求失败或字段缺失时不猜测，保留上一次提示（清空会让输入框看起来可用）。
       ctx.effect(function () {
