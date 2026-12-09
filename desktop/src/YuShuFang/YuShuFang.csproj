@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>netcoreapp3.1</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>YuShuFang</AssemblyName>
+    <RootNamespace>YuShuFang</RootNamespace>
+    <Nullable>disable</Nullable>
+    <LangVersion>8.0</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Update="..\..\data\*.json" CopyToOutputDirectory="PreserveNewest" Link="data\%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

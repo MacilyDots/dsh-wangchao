@@ -18,6 +18,7 @@ dist/
 shots/
 *.png
 !promo-screenshots/*.png
+!demo-home-*.png
 *.webm
 
 # 日志与临时导出

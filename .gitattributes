@@ -6,6 +6,9 @@
 # assertHostCodeFresh 在每次提交后都误报 ERR_STALE_HOST_CODE。
 * text=auto eol=lf
 
+# Windows 批处理在已测产物中为 CRLF，保持不转换，避免 cmd.exe 解析问题
+*.cmd text eol=crlf
+
 # 二进制文件不做文本转换
 *.png binary
 *.jpg binary

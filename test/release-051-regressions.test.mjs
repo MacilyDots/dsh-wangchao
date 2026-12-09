@@ -19,7 +19,7 @@ function bind(code, fixture) {
 }
 
 test('release manifest is complete and the entry imports', async () => {
-  assert.equal(pkg.version, '0.5.1');
+  assert.equal(pkg.version, '0.5.2');
   assert.equal(new Set(pkg.files).size, pkg.files.length);
   for (const file of pkg.files) assert.ok(fs.statSync(new URL('../' + file, import.meta.url)).isFile(), file);
   const loaded = await import('../index.mjs');

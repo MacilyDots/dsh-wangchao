@@ -1,77 +1,130 @@
-# Wangchao (dsh-wangchao)
+# dsh-wangchao (Wangchao · YuShuFang)
 
-[简体中文](README.md) | English
+`dsh-wangchao` is a community-maintained cross-session observation plugin and standalone desktop preview for DeepSeek Harness (DSH). It is not an official DeepSeek plugin.
 
-Wangchao is a cross-session control plugin for DeepSeek Harness (DSH). It provides the “Imperial Study” workspace: one place for authorized sessions, project research, ideas, memory, memorials, and governance state, with traceable sources. This document covers version `0.5.1`.
+Starting with `0.5.2`, distribution is split into two clearly separated artifacts:
 
-## What it is for
+1. **DSH Plugin (npm)**: Remains the in-host DeepSeek Harness observation plugin, keeping its existing sidebar panel entry.
+2. **Windows Standalone Desktop Preview (`YuShuFang.exe`)**: Downloaded separately as a native Windows WPF **portable archive (not an MSI installer)**. It does not use a browser shell, does not embed DSH, and closing the window does not stop the DSH host.
 
-When work is spread across many conversations, the hard part is not model capability but knowing where context lives, where a conclusion came from, and what the current permission boundary is. Wangchao:
+> **Important Scope & Safety Notice**
+> - **No live DSH channel yet**: The `0.5.2` Windows desktop shell does **not** connect to a live DSH channel and always displays `实时 DSH：未接通` (Live DSH: Disconnected).
+> - **Snapshots are not live**: Even when an authorized read-only static snapshot is placed locally, it is strictly read-only, **never represents a live/synced connection**, and write actions (`Confirm` / `Return` / dispatch) remain **permanently disabled** in all snapshot and offline modes.
+> - **Host sidebar entry unchanged**: DeepSeek Harness currently exposes **no official slot beside the account row** (`sidebar.footer.action` renders above Settings). Without patching the host or injecting DOM/CSS, the plugin keeps its existing `sidebar.panellist` entry.
 
-- reads only explicitly authorized sessions and exposes status, detail, summaries, and references;
-- keeps conclusions, facts, hypotheses, and model suggestions separate;
-- separates “adopt a plan” from “execute a task”; execution is off by default;
-- marks uncertain outcomes as unknown instead of retrying or backfilling silently.
+---
 
-## The workspace
+## Real App Previews (Windows Portable Build · Fixture Data Only)
 
-- **Chief**: a read-only adviser. It can read authorized summaries, project facts, and citations, and propose plans. It cannot modify files or dispatch execution directly.
-- **Plans and tasks**: you can adopt, reject, or copy them. Execution requires separate authorization and per-task confirmation. This version accepts dispatch only in explicitly configured, isolated fake-model tests. Real execution remains frozen.
-- **Projects and research**: stages, lifecycle events, idea inbox, fact claims, disputes, and recovery packs.
-- **Memory**: layered memory, search, context compilation, review queue, and manual review entry points.
-- **Terms, inbox, and charter**: chief terms and handover, a read-only memorial inbox, and the rule text with its version.
-- **Treasury and Censorate**: local budget observation, anomalies, and “unverified” states. When something cannot be checked, the UI says so rather than showing a false pass.
-- **Desktop workspace**: light/dark themes, report bar, evidence drawer, and a standalone window.
+Both screenshots below were captured directly from the `0.5.2` Windows portable build (`YuShuFang.exe` + `YuShuFang.dll`) running solely with local mock fixtures (`data\fixture-samples.json`) — no real snapshots or production data:
 
-## Permissions and defaults
+### Day Theme (1280×800)
+![YuShuFang Day Theme Real Capture](demo-home-day-1280x800.png)
 
-- **Read-only by default**: sessions outside the configured allowlist are not collected; revoked access does not keep serving old content.
-- **Execution is off by default**: enabling it requires a separate configuration step and still passes the root guard, execution policy, budget gate, and task lifecycle checks.
-- **Adoption is not execution**: adoption is a local archive only; execution needs a separate confirmation.
-- **Unknown stays blocked**: unknown results, unknown cost, or unconfirmed stops remain blocking. They are not retried automatically or treated as zero cost.
-- **Local budget is not a provider bill ceiling**: it is a local estimate and circuit breaker; actual charges follow the provider bill.
+### Night Theme (1280×800)
+![YuShuFang Night Theme Real Capture](demo-home-night-1280x800.png)
 
-## Install
+---
 
-Download `dsh-wangchao-0.5.1.tgz` from the [v0.5.1 release page](https://github.com/MacilyDots/dsh-wangchao/releases/tag/v0.5.1) and verify it against the SHA-256 listed there. This example uses the CLI-managed `web` profile.
+## Release Matrix
+
+| Item | Details |
+|---|---|
+| Candidate Version | `0.5.2` |
+| npm Package | `dsh-wangchao` (DSH plugin only) |
+| Windows Desktop Artifact | `YuShuFang` native WPF portable bundle (separate download, **not MSI**) |
+| Live DSH Connection | **Not connected** (mock fixtures + optional read-only static snapshot only) |
+| Desktop Write / Dispatch | **Always disabled** in offline & static-snapshot modes |
+| License | MIT |
+
+---
+
+## 1. Windows Standalone Portable Preview (Separate Download)
+
+### 1.1 Requirements
+
+- OS: Windows 10 / 11 (64-bit)
+- Runtime: Framework-dependent build requiring **.NET Core 3.1 Desktop Runtime (`Microsoft.WindowsDesktop.App 3.1.0`)** on the target machine. No self-contained binary or MSI installer is shipped in `0.5.2`.
+- Support status: `.NET Core 3.1` is **end-of-life (EOL)**. This preview is only recommended for environments that **already have this runtime installed**; do not ask new users to install an EOL runtime. For new environments, evaluate a migration to a supported modern .NET/WPF release later (without changing the tested `0.5.2` artifacts).
+- Privileges: **No administrator rights required**; writes no registry keys and installs no Windows services.
+
+### 1.2 Public Portable Files
+
+Extract the portable archive into any user-writable directory (e.g., `local-install-0.5.2\`):
+
+```text
+local-install-0.5.2/
+├── YuShuFang.exe
+├── YuShuFang.dll
+├── YuShuFang.deps.json
+├── YuShuFang.runtimeconfig.json
+└── data/
+    └── fixture-samples.json
+```
+
+> The public portable bundle **excludes** any real snapshots (`authorized-readonly-snapshot.json`), persisted UI state (`ui-state.json`), or logs.
+
+### 1.3 Launch, Close, and Removal
+
+- **Launch**: Run `YuShuFang.exe` directly. Closing the window terminates only the desktop process and leaves any running DSH host untouched.
+- **CLI Flags**:
+  - `--offline`: Forces offline mode before ViewModel initialization (static snapshots do not participate in online state; write actions remain disabled).
+  - `--nav home|inbox|projects|records`: Opens directly on the specified view.
+- **Uninstall / Rollback**: Close `YuShuFang.exe` and **delete the extracted folder**. No uninstaller is needed.
+
+### 1.4 Three-State Data Separation
+
+| State | Source | UI Indicator | Write Actions |
+|---|---|---|---|
+| **Mock Fixtures** | `data\fixture-samples.json` | Prominent "模拟" (Mock) seal banner on Home; red fixture notice in Inbox | Disabled |
+| **Authorized Read-Only Snapshot** | Optional `data\authorized-readonly-snapshot.json` | Labeled static read-only snapshot (non-live); flagged expired after 24h | Disabled |
+| **Live DSH Channel** | Not yet wired in `0.5.2` | Always shows `实时 DSH：未接通` (Live DSH: Disconnected) | Disabled |
+
+### 1.5 Implemented Desktop Capabilities
+
+- Native Windows WPF `WinExe` (no Edge/Chrome `--app`, no WebView2, no embedded DSH host).
+- Supports `1280×800` and `960×640` layouts with Day/Night theme switching that preserves active view, dossier selection, expanded evidence state, and scroll reading position.
+- Dossier-first Home layout (14% nav / 20% hand dossiers / 66% main dossier) with fixed bottom review actions (disabled until live channel exists) that automatically hide on non-Home pages.
+- Inbox click-to-locate with scroll-into-view, golden pulse highlight, and cross-page alert jump from Home; read state is strictly `已阅 / 未阅` (Read / Unread) and never conflated with "Fixed".
+- Bottom "Ask Chief" button opens a local placeholder popup without connecting to DSH or launching a second agent host.
+
+---
+
+## 2. DSH Plugin (npm)
+
+> Full plugin features, configuration, and the previous documentation are preserved in [README.plugin.en.md](README.plugin.en.md) (feature docs from 0.5.1; installation steps below take precedence).
+
+The `npm` package remains the DSH in-host plugin (it does not bundle the Windows `.exe`). Install into a test profile:
 
 ```powershell
-$archive = (Resolve-Path './dsh-wangchao-0.5.1.tgz').Path
-dsh plugin --profile web add $archive
+dsh plugin --profile <profile> add dsh-wangchao
 ```
 
-Desktop users manage installation through the Desktop plugin interface. To configure observation mode explicitly, add the following to a profile with Wangchao installed.
+Restart DSH and open **御书房** from the sidebar.
 
-```yaml
-- insert:
-    - id: dsh-wangchao
-      name: dsh-wangchao
-      config:
-        observeOnly: true
-```
+### Why the Host Entry Has Not Moved
 
-`observeOnly: true` enables read-only observation only. Enable other capabilities one by one for your own profile; do not copy another machine's production configuration.
+- Inspecting DSH's sidebar extension contract confirms there is **no official slot beside the account row** (`sidebar.footer.action` stacks above Settings).
+- Because this project does not patch the DSH host or inject DOM/CSS, the plugin retains its original `sidebar.panellist` entry.
 
-### Upgrade
+### Default Plugin Guardrails
 
-1. Stop DSH and back up the target profile's `package.json`, `cordis.patch.yml`, and Wangchao state directory.
-2. Install the 0.5.1 package as shown above and retain the existing profile configuration.
-3. After start-up, verify the package version is `0.5.1` and that the existing configuration, task ledger, authorization scope, and shutdown records were not rewritten.
-4. In the workspace, check session status, task list, and Censorate notices. Unknown cost or unconfirmed stops must remain as they are.
+- Deny-by-default collection (`allowSessions: []`, `allowCwds: []`; exclude rules take precedence).
+- `observeOnly: true` and `allowManualSummary: false` by default (`dryRun` preview only, no background model calls).
+- Removal: `dsh plugin --profile <profile> remove dsh-wangchao` (state directory is preserved until manually removed).
 
-## Fixes in 0.5.1
+---
 
-- **Pre-start failure cleanup**: a failure before the execution unit is called is recorded as `failed / not-started`, the child registration for that attempt is removed, and the failure is not misreported as unknown cost. If start-up was attempted or evidence is incomplete, the result remains `unknown`.
-- **Truncated output cleanup**: an execution that stops at `max-tokens` is recorded as failed. The child registration is cleared after identity, tool audit, and disposal are confirmed. If a summary stops at the limit without usable text, the run records `output-truncated-before-text` and possible charges without saving a summary.
+## 3. Known Limitations (0.5.2)
 
-## Verification status
+1. **No live DSH channel**: Real-time IPC/API to DSH is not implemented; all write/dispatch actions remain disabled and static snapshots never masquerade as live connections.
+2. **Runtime dependency**: Requires `.NET Core 3.1 Desktop Runtime` on the machine (framework-dependent portable build).
+3. **Unverified environments**: 125%/150% DPI scaling, multi-monitor dragging, and clean machines without .NET Core 3.1 Desktop Runtime have not been separately verified.
+4. **Placeholder assistant**: "Ask Chief" is a local UI placeholder only.
+5. **Host slot availability**: Original sidebar entry remains until the host provides an official account-adjacent slot.
 
-- The 0.5.1 package version, release manifest, and packaged files have been checked for consistency.
-- Targeted regressions cover the pre-start failure and truncated-output paths. Real model calls, real executor round-trips, and desktop visual acceptance require separate authorization and verification in the target profile.
-- Install the `.tgz` with the profile plugin command shown above.
+---
 
-## License and security
+## License
 
-MIT. See [SECURITY-ADVISORY.md](SECURITY-ADVISORY.md) for security boundaries and upgrade notes.
-
-[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+MIT
